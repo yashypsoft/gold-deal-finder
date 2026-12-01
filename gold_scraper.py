@@ -29,6 +29,19 @@ _EXCLUDE_PATTERNS = [
     r'e[- ]?gift\s*card',
     r'gift\s*card',
     r'gift\s*voucher',
+    r'bangladeshi',
+    r'rough\s*coin',
+    r'imitation',
+    r'artificial',
+    r'replica',
+    r'\bbrass\b',
+    r'\bcopper\b',
+    r'\balloy\b',
+    r'rolled\s*gold',
+    r'micro\s*gold',
+    r'(?:one|1)\s*gram\s*gold',
+    r'panchdhatu',
+    r'ashtadhatu',
 ]
 _EXCLUDE_RE = re.compile('|'.join(_EXCLUDE_PATTERNS), re.IGNORECASE)
  
@@ -36,6 +49,11 @@ _EXCLUDE_RE = re.compile('|'.join(_EXCLUDE_PATTERNS), re.IGNORECASE)
 def is_real_gold_product(title: str) -> bool:
     """Return False for gold-plated / fashion / non-coin products."""
     return not bool(_EXCLUDE_RE.search(title))
+
+
+def is_plausible_gold_price(selling_price: float, expected_price: float) -> bool:
+    """Reject fake/imitation listings priced below 50% of expected gold melt value."""
+    return selling_price >= 1000 and expected_price > 0 and (selling_price / expected_price) >= 0.50
 
 class GoldScraper:
     def __init__(self):
@@ -241,9 +259,7 @@ class GoldScraper:
                 return current
             if default_purity:
                 return default_purity
-            if any(k in title_lower for k in ['coin', 'bar', 'biscuit', 'ingot', 'bullion', 'sovereign', 'lakshmi', 'ganesh', 'victoria', 'pamp']):
-                return '24K'
-            if 'gold' in title_lower:
+            if 'gold' in title_lower or any(k in title_lower for k in ['coin', 'bar', 'biscuit', 'ingot', 'bullion', 'sovereign', 'lakshmi', 'ganesh', 'victoria', 'pamp']):
                 return '22K'
             return None
 
@@ -318,17 +334,18 @@ class GoldScraper:
             if is_valid_weight(calculated_total):
                 return resolve_purity(purity), calculated_total
     
-        # CASE 2: Plus sums outside parentheses (e.g., "1gm + 1gm")
-        if '+' in title_lower:
-            parts = re.split(r'\s*\+\s*', title_lower)
-            plus_weights = []
-            for part in parts:
-                m = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', part)
-                if m:
-                    w = float(m.group(1))
-                    if is_valid_weight(w):
-                        plus_weights.append(w)
-            if plus_weights:
+        # CASE 2: Contiguous plus sums outside parentheses (e.g., "2g+1g" or "1gm + 1gm")
+        plus_expr = re.search(
+            r'(\d+\.?\d*\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\s*(?:\+\s*\d+\.?\d*\s*(?:grams?|gms?|gm|gr|gg|g(?!\w)))+)',
+            title_lower,
+        )
+        if plus_expr:
+            plus_weights = [
+                float(w)
+                for w in re.findall(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))', plus_expr.group(1))
+                if is_valid_weight(float(w))
+            ]
+            if len(plus_weights) >= 2:
                 return resolve_purity(purity), sum(plus_weights)
     
         # CASE 3: Hyphen before weight "Coin-1gm" "Coin- 0.500 gm"
@@ -1571,6 +1588,8 @@ class GoldScraper:
                     is_jewellery = (product_type == 'jewellery')
                     expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
                     expected_price = expected_info['total_expected']
+                    if not is_plausible_gold_price(selling_price, expected_price):
+                        continue
                     discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
 
                     url_key = item.get('url_key', '')
@@ -1683,6 +1702,8 @@ class GoldScraper:
                     is_jewellery = (product_type == 'jewellery')
                     expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
                     expected_price = expected_info['total_expected']
+                    if not is_plausible_gold_price(selling_price, expected_price):
+                        continue
                     discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
 
                     dam_images = price_info.get('variant_dam_images', '') or ''
@@ -1755,6 +1776,8 @@ class GoldScraper:
             is_jewellery = (product_type == 'jewellery')
             expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
             expected_price = expected_info['total_expected']
+            if not is_plausible_gold_price(selling_price, expected_price):
+                return None
             discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
 
             base_url = val.get('baseUrl') or ''
@@ -1984,6 +2007,8 @@ class GoldScraper:
                     is_jewellery = (product_type == 'jewellery')
                     expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
                     expected_price = expected_info['total_expected']
+                    if not is_plausible_gold_price(selling_price, expected_price):
+                        continue
                     discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
 
                     img_match = re.search(r'<img[^>]+class="s-image"[^>]+src="([^"]+)"', block)
@@ -2086,6 +2111,8 @@ class GoldScraper:
                     is_jewellery = (product_type == 'jewellery')
                     expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
                     expected_price = expected_info['total_expected']
+                    if not is_plausible_gold_price(selling_price, expected_price):
+                        continue
                     discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
 
                     products.append({
