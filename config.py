@@ -27,6 +27,7 @@ GOLDAPI_TOKEN = os.getenv('GOLDAPI_TOKEN', '')
 # API Endpoints
 AJIO_API_URL = "https://www.ajio.com/api/search"
 MYNTRA_API_URL = "https://www.myntra.com/gateway/v4/search"
+MYNTRA_PROXY = os.getenv('MYNTRA_PROXY', '')
 
 # GST Rate (for India)
 GST_RATE = 0  # 3% GST on gold

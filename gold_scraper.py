@@ -1,12 +1,13 @@
 import json
 import os
+import socket
 import requests
 import time
 import re
 import random
 import urllib.parse
 from typing import Dict, List, Optional, Tuple, Any
-from config import AJIO_API_URL, SEARCH_PARAMS, REQUEST_DELAY
+from config import AJIO_API_URL, MYNTRA_PROXY, SEARCH_PARAMS, REQUEST_DELAY
 from price_calculator import GoldPriceCalculator
 import math
 from datetime import datetime
@@ -595,28 +596,52 @@ class GoldScraper:
                 print(f"Myntra JSON decode error: {e}")
                 return [], 0
 
-        # Fetch page 1
+        # Build ordered list of proxy candidates: configured MYNTRA_PROXY first,
+        # otherwise direct connection followed by local WARP SOCKS5 proxy if listening.
+        proxy_candidates: List[Optional[str]] = []
+        configured_proxy = (MYNTRA_PROXY or os.getenv("MYNTRA_PROXY", "")).strip()
+        if configured_proxy:
+            proxy_candidates.append(configured_proxy)
+        proxy_candidates.append(None)
+        if configured_proxy != "socks5h://127.0.0.1:40000":
+            try:
+                with socket.create_connection(("127.0.0.1", 40000), timeout=0.3):
+                    proxy_candidates.append("socks5h://127.0.0.1:40000")
+            except OSError:
+                pass
+
+        # Fetch page 1 across proxy candidates until products are found
         raw_products = []
         total_count = 0
-        try:
-            from curl_cffi import requests as cffi_requests
-            session = cffi_requests.Session(impersonate='chrome120')
-            r1 = session.get('https://www.myntra.com/gold-coin?p=1', headers=browser_headers, timeout=15)
-            if r1.status_code == 200:
-                p1_items, total_count = extract_products_from_myntra_html(r1.text)
-                raw_products.extend(p1_items)
-            else:
-                print(f"Myntra page 1 status: {r1.status_code}")
-        except Exception as e:
-            print(f"Myntra cffi page 1 error: {e}")
+        active_proxies: Optional[Dict[str, str]] = None
+        for proxy_url in proxy_candidates:
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            try:
+                from curl_cffi import requests as cffi_requests
+                session = cffi_requests.Session(impersonate='chrome120', proxies=proxies)
+                r1 = session.get('https://www.myntra.com/gold-coin?p=1', headers=browser_headers, timeout=15)
+                if r1.status_code == 200:
+                    p1_items, total_count = extract_products_from_myntra_html(r1.text)
+                    if p1_items:
+                        raw_products.extend(p1_items)
+                        active_proxies = proxies
+                        if proxy_url:
+                            print(f"✅ Myntra using proxy: {proxy_url}")
+                        break
+                    else:
+                        print(f"Myntra page 1 returned 0 products (len={len(r1.text)}, proxy={proxy_url or 'direct'})")
+                else:
+                    print(f"Myntra page 1 status: {r1.status_code} (proxy={proxy_url or 'direct'})")
+            except Exception as e:
+                print(f"Myntra cffi page 1 error (proxy={proxy_url or 'direct'}): {e}")
 
-        # Fetch remaining pages concurrently
+        # Fetch remaining pages concurrently using the working proxy (if any)
         if total_count > 0 and len(raw_products) > 0:
             total_pages = min(12, math.ceil(total_count / 40))
             def fetch_myntra_page(page_num: int):
                 try:
                     from curl_cffi import requests as cffi_requests
-                    s = cffi_requests.Session(impersonate='chrome120')
+                    s = cffi_requests.Session(impersonate='chrome120', proxies=active_proxies)
                     r = s.get(f'https://www.myntra.com/gold-coin?p={page_num}', headers=browser_headers, timeout=15)
                     if r.status_code == 200:
                         items, _ = extract_products_from_myntra_html(r.text)
