@@ -1181,18 +1181,35 @@ class GoldScraper:
         print("🔄 Scraping Tanishq (Titan)...")
         products = []
         seen_urls = set()
+        url = "https://www.tanishq.co.in/on/demandware.store/Sites-Tanishq-Site/en_IN/Search-UpdateGrid?cgid=tq-gold-coins&start=0&sz=100"
 
+        attempts: List[Tuple[str, Optional[Dict[str, str]]]] = [("chrome136", None), ("chrome120", None)]
+        try:
+            with socket.create_connection(("127.0.0.1", 40000), timeout=0.3):
+                warp = {"http": "socks5h://127.0.0.1:40000", "https": "socks5h://127.0.0.1:40000"}
+                attempts.extend([("chrome136", warp), ("safari18_0", warp)])
+        except OSError:
+            pass
+
+        html = ""
         try:
             from curl_cffi import requests as c_requests
-            session = c_requests.Session(impersonate='chrome120')
+            for imp, proxies in attempts:
+                try:
+                    session = c_requests.Session(impersonate=imp, proxies=proxies)
+                    r = session.get(url, timeout=12)
+                    if r.status_code == 200 and r.text and "Just a moment" not in r.text:
+                        html = r.text
+                        break
+                except Exception:
+                    continue
         except Exception:
-            session = requests.Session()
-
-        try:
-            url = "https://www.tanishq.co.in/on/demandware.store/Sites-Tanishq-Site/en_IN/Search-UpdateGrid?cgid=tq-gold-coins&start=0&sz=100"
-            r = session.get(url, timeout=12)
+            r = requests.Session().get(url, timeout=12)
             if r.status_code == 200 and r.text:
                 html = r.text
+
+        try:
+            if html:
                 tiles = html.split('data-productpositioninplp=')
                 if len(tiles) <= 1:
                     tiles = html.split('class="col-6 col-sm-4')
@@ -1286,8 +1303,13 @@ class GoldScraper:
         }
         seen_urls = set()
         try:
-            session = requests.Session()
-            r = session.get('https://www.mmtcpamp.com/shop/gold', headers=headers, timeout=12)
+            try:
+                from curl_cffi import requests as c_requests
+                session = c_requests.Session(impersonate='chrome136')
+                r = session.get('https://www.mmtcpamp.com/shop/gold', headers=headers, timeout=12)
+            except Exception:
+                session = requests.Session()
+                r = session.get('https://www.mmtcpamp.com/shop/gold', headers=headers, timeout=12)
             if r.status_code == 200:
                 m = re.search(r'<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>', r.text)
                 if m:
