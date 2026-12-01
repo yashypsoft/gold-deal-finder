@@ -49,6 +49,14 @@ class GoldScraper:
             'sec-fetch-site': 'same-origin',
             'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36',
         }
+
+    def _get_warp_proxies(self) -> Optional[Dict[str, str]]:
+        """Return local Cloudflare WARP SOCKS5 proxy dict if listening on 127.0.0.1:40000."""
+        try:
+            with socket.create_connection(("127.0.0.1", 40000), timeout=0.3):
+                return {"http": "socks5h://127.0.0.1:40000", "https": "socks5h://127.0.0.1:40000"}
+        except OSError:
+            return None
     
     def create_myntra_session(self):
         """Create and prepare a session for Myntra with proper cookies"""
@@ -1711,6 +1719,333 @@ class GoldScraper:
         print(f"✅ Malabar Gold total: {len(products)}")
         return products
 
+    def _parse_flipkart_product(self, val: Dict, source: str, base_domain: str) -> Optional[Dict]:
+        """Parse a Flipkart/Shopsy productInfo.value dict into a normalized deal dict."""
+        try:
+            titles = val.get('titles') or {}
+            title = (titles.get('title') or titles.get('newTitle') or '').strip()
+            brand = (titles.get('superTitle') or val.get('productBrand') or source).strip()
+            if not title or 'silver' in title.lower() or not is_real_gold_product(title):
+                return None
+
+            availability = val.get('availability') or {}
+            buyability = val.get('buyability') or {}
+            if availability.get('intent') == 'OUT_OF_STOCK' or buyability.get('intent') == 'OUT_OF_STOCK':
+                return None
+
+            pricing = val.get('pricing') or {}
+            selling_price = float((pricing.get('finalPrice') or {}).get('value') or 0)
+            original_price = float((pricing.get('mrp') or {}).get('value') or 0)
+            for p_item in pricing.get('prices') or []:
+                p_type = p_item.get('priceType')
+                p_val = float(p_item.get('value') or 0)
+                if p_type in ('SPECIAL_PRICE', 'FINAL_PRICE') and p_val > 0:
+                    selling_price = p_val
+                elif p_type in ('FSP', 'MRP') and p_val > original_price:
+                    original_price = p_val
+            if selling_price < 1000:
+                return None
+            if original_price < selling_price:
+                original_price = selling_price
+
+            purity, weight = self.extract_purity_and_weight(title)
+            if not purity or not weight or weight < 0.3:
+                return None
+
+            product_type = self.determine_product_type(title)
+            is_jewellery = (product_type == 'jewellery')
+            expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
+            expected_price = expected_info['total_expected']
+            discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
+
+            base_url = val.get('baseUrl') or ''
+            prod_url = base_url if base_url.startswith('http') else f"{base_domain}{base_url}"
+            images = (val.get('media') or {}).get('images') or []
+            img_url = ''
+            if images and isinstance(images[0], dict):
+                img_url = (images[0].get('url') or '').replace('{@width}', '400').replace('{@height}', '400').replace('{@quality}', '80')
+
+            return {
+                'source': source,
+                'title': title,
+                'weight_grams': weight,
+                'purity': purity,
+                'product_type': product_type,
+                'is_jewellery': is_jewellery,
+                'selling_price': round(selling_price, 2),
+                'original_price': round(original_price, 2),
+                'expected_price': round(expected_price, 2),
+                'discount_percent': discount_percent,
+                'price_per_gram': round(selling_price / weight, 2),
+                'url': prod_url,
+                'image_url': img_url,
+                'brand': brand,
+                'spot_price': expected_info['spot_price_per_gram'],
+                'making_charges_percent': expected_info['making_charges_percent'],
+                'gst_percent': expected_info['gst_percent'],
+                'timestamp': datetime.now().isoformat()
+            }
+        except Exception:
+            return None
+
+    def scrape_shopsy(self) -> List[Dict]:
+        print("🔄 Scraping Shopsy...")
+        products = []
+        seen_urls = set()
+        try:
+            from curl_cffi import requests as c_requests
+            warp = self._get_warp_proxies()
+            proxies_list: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
+            for page in range(1, 4):
+                url = f"https://www.shopsy.in/search?q=gold%20coin&page={page}"
+                slots = []
+                for px in proxies_list:
+                    try:
+                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, timeout=15)
+                        if r.status_code == 200:
+                            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text)
+                            if m:
+                                data = json.loads(m.group(1))
+                                slots = data.get('props', {}).get('pageProps', {}).get('initialState', {}).get('pageData', {}).get('RESPONSE', {}).get('slots', [])
+                                if slots:
+                                    break
+                    except Exception:
+                        continue
+                if not slots:
+                    break
+                for slot in slots:
+                    for item in slot.get('widget', {}).get('data', {}).get('products', []) or []:
+                        val = (item.get('productInfo') or {}).get('value') or {}
+                        parsed = self._parse_flipkart_product(val, 'Shopsy', 'https://www.shopsy.in')
+                        if parsed and parsed['url'] not in seen_urls:
+                            seen_urls.add(parsed['url'])
+                            products.append(parsed)
+        except Exception as e:
+            print(f"Shopsy scraping error: {e}")
+
+        print(f"✅ Shopsy total: {len(products)}")
+        return products
+
+    def scrape_flipkart(self) -> List[Dict]:
+        print("🔄 Scraping Flipkart...")
+        products = []
+        seen_urls = set()
+        try:
+            from curl_cffi import requests as c_requests
+            warp = self._get_warp_proxies()
+            proxies_list: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
+            for page in range(1, 4):
+                url = f"https://www.flipkart.com/search?q=gold%20coin&otracker=search&otracker1=search&marketplace=FLIPKART&as-show=on&as=off&page={page}"
+                slots = []
+                for px in proxies_list:
+                    try:
+                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, timeout=15)
+                        if r.status_code == 200:
+                            m = re.search(r'window\.__INITIAL_STATE__\s*=\s*(\{.*?\});\s*</script>', r.text, re.DOTALL)
+                            if m:
+                                data = json.loads(m.group(1))
+                                slots = data.get('pageDataV4', {}).get('page', {}).get('data', {}).get('10003', [])
+                                if slots:
+                                    break
+                    except Exception:
+                        continue
+                if not slots:
+                    break
+                for slot in slots:
+                    for item in slot.get('widget', {}).get('data', {}).get('products', []) or []:
+                        val = (item.get('productInfo') or {}).get('value') or {}
+                        parsed = self._parse_flipkart_product(val, 'Flipkart', 'https://www.flipkart.com')
+                        if parsed and parsed['url'] not in seen_urls:
+                            seen_urls.add(parsed['url'])
+                            products.append(parsed)
+        except Exception as e:
+            print(f"Flipkart scraping error: {e}")
+
+        print(f"✅ Flipkart total: {len(products)}")
+        return products
+
+    def scrape_amazon(self) -> List[Dict]:
+        print("🔄 Scraping Amazon India...")
+        products = []
+        seen_asins = set()
+        try:
+            from curl_cffi import requests as c_requests
+            warp = self._get_warp_proxies()
+            proxies_list: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
+            headers = {
+                'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'accept-language': 'en-IN,en-GB;q=0.9,en;q=0.8',
+            }
+            for page in range(1, 4):
+                url = f"https://www.amazon.in/s?k=gold+coin&crid=398ZN2L1A9EDN&sprefix=gold+coin%2Caps%2C296&ref=nb_sb_noss_2&page={page}"
+                html = ""
+                for px in proxies_list:
+                    try:
+                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, headers=headers, timeout=15)
+                        if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
+                            html = r.text
+                            break
+                    except Exception:
+                        continue
+                if not html:
+                    break
+
+                blocks = html.split('data-component-type="s-search-result"')
+                for idx in range(1, len(blocks)):
+                    block = blocks[idx]
+                    asin_match = re.search(r'data-asin="([A-Z0-9]{10})"', blocks[idx - 1][-300:] + block[:300])
+                    if not asin_match:
+                        continue
+                    asin = asin_match.group(1)
+                    if asin in seen_asins or 'currently unavailable' in block.lower():
+                        continue
+
+                    h2_texts = [re.sub(r'<[^>]+>', '', h).strip() for h in re.findall(r'<h2[^>]*>(.*?)</h2>', block, re.DOTALL)]
+                    h2_texts = [t for t in h2_texts if t and t.lower() not in ('more results', 'sponsored')]
+                    if not h2_texts:
+                        continue
+                    if len(h2_texts) >= 2:
+                        brand = h2_texts[0]
+                        title = f"{brand} {h2_texts[1]}" if brand.lower() not in h2_texts[1].lower() else h2_texts[1]
+                    else:
+                        brand = 'Amazon'
+                        title = h2_texts[0]
+
+                    title = ' '.join(title.split())
+                    if 'silver' in title.lower() or not is_real_gold_product(title):
+                        continue
+
+                    price_match = re.search(r'class="a-price-whole">([\d,]+)', block)
+                    if not price_match:
+                        continue
+                    selling_price = float(price_match.group(1).replace(',', ''))
+                    if selling_price < 1000:
+                        continue
+
+                    purity, weight = self.extract_purity_and_weight(title)
+                    if not purity or not weight or weight < 0.3:
+                        continue
+
+                    seen_asins.add(asin)
+                    product_type = self.determine_product_type(title)
+                    is_jewellery = (product_type == 'jewellery')
+                    expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
+                    expected_price = expected_info['total_expected']
+                    discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
+
+                    img_match = re.search(r'<img[^>]+class="s-image"[^>]+src="([^"]+)"', block)
+                    img_url = img_match.group(1) if img_match else ''
+
+                    products.append({
+                        'source': 'Amazon',
+                        'title': title,
+                        'weight_grams': weight,
+                        'purity': purity,
+                        'product_type': product_type,
+                        'is_jewellery': is_jewellery,
+                        'selling_price': round(selling_price, 2),
+                        'original_price': round(selling_price, 2),
+                        'expected_price': round(expected_price, 2),
+                        'discount_percent': discount_percent,
+                        'price_per_gram': round(selling_price / weight, 2),
+                        'url': f"https://www.amazon.in/dp/{asin}",
+                        'image_url': img_url,
+                        'brand': brand,
+                        'spot_price': expected_info['spot_price_per_gram'],
+                        'making_charges_percent': expected_info['making_charges_percent'],
+                        'gst_percent': expected_info['gst_percent'],
+                        'timestamp': datetime.now().isoformat()
+                    })
+        except Exception as e:
+            print(f"Amazon scraping error: {e}")
+
+        print(f"✅ Amazon total: {len(products)}")
+        return products
+
+    def scrape_tatacliq(self) -> List[Dict]:
+        print("🔄 Scraping Tata CLiQ...")
+        products = []
+        seen_urls = set()
+        headers = {
+            'accept': 'application/json',
+            'origin': 'https://www.tatacliq.com',
+            'referer': 'https://www.tatacliq.com/',
+        }
+        try:
+            from curl_cffi import requests as c_requests
+            session = c_requests.Session(impersonate='chrome136')
+            for page in range(0, 3):
+                api_url = (
+                    "https://searchbff.tatacliq.com/products/mpl/search"
+                    "?searchText=coins%2C%20bars%2C%20stones-gold%3Arelevance%3Alist%3AlistId_9b76631e219841459f507c6d3c376cc6%3AinStockFlag%3Atrue%3Acategory%3AMSH2010102"
+                    f"&isKeywordRedirect=false&isKeywordRedirectEnabled=true&channel=WEB&isMDE=true&isTextSearch=false&isFilter=false&qc=false&page={page}&pageSize=40"
+                )
+                r = session.get(api_url, headers=headers, timeout=15)
+                if r.status_code != 200:
+                    break
+                items = r.json().get('searchresult', [])
+                if not items:
+                    break
+
+                for item in items:
+                    if item.get('inStockFlag') is False:
+                        continue
+                    title = (item.get('productname') or '').strip()
+                    if not title or 'silver' in title.lower() or not is_real_gold_product(title):
+                        continue
+
+                    price_obj = item.get('price') or {}
+                    selling_price = float((price_obj.get('sellingPrice') or {}).get('doubleValue') or 0)
+                    original_price = float((price_obj.get('mrpPrice') or {}).get('doubleValue') or selling_price)
+                    if selling_price < 1000:
+                        continue
+
+                    purity, weight = self.extract_purity_and_weight(title)
+                    if not purity or not weight or weight < 0.3:
+                        continue
+
+                    web_url = item.get('webURL') or ''
+                    prod_url = web_url if web_url.startswith('http') else f"https://www.tatacliq.com{web_url}"
+                    if prod_url in seen_urls:
+                        continue
+                    seen_urls.add(prod_url)
+
+                    img_url = item.get('imageURL') or ''
+                    if img_url.startswith('//'):
+                        img_url = f"https:{img_url}"
+
+                    product_type = self.determine_product_type(title)
+                    is_jewellery = (product_type == 'jewellery')
+                    expected_info = self.price_calculator.calculate_expected_price(weight, purity, is_jewellery)
+                    expected_price = expected_info['total_expected']
+                    discount_percent = self.price_calculator.calculate_discount_percentage(selling_price, expected_price)
+
+                    products.append({
+                        'source': 'Tata CLiQ',
+                        'title': title,
+                        'weight_grams': weight,
+                        'purity': purity,
+                        'product_type': product_type,
+                        'is_jewellery': is_jewellery,
+                        'selling_price': round(selling_price, 2),
+                        'original_price': round(original_price, 2),
+                        'expected_price': round(expected_price, 2),
+                        'discount_percent': discount_percent,
+                        'price_per_gram': round(selling_price / weight, 2),
+                        'url': prod_url,
+                        'image_url': img_url,
+                        'brand': item.get('brandname') or 'Tata CLiQ',
+                        'spot_price': expected_info['spot_price_per_gram'],
+                        'making_charges_percent': expected_info['making_charges_percent'],
+                        'gst_percent': expected_info['gst_percent'],
+                        'timestamp': datetime.now().isoformat()
+                    })
+        except Exception as e:
+            print(f"Tata CLiQ scraping error: {e}")
+
+        print(f"✅ Tata CLiQ total: {len(products)}")
+        return products
+
     def scrape_all(self, progress_callback=None, sites: Optional[List[str]] = None) -> List[Dict]:
         """
         Scrapes all or selected sources concurrently with live progress reporting.
@@ -1728,6 +2063,10 @@ class GoldScraper:
             ('josalukkas', 'Jos Alukkas', self.scrape_josalukkas),
             ('joyalukkas', 'Joyalukkas', self.scrape_joyalukkas),
             ('malabar', 'Malabar Gold', self.scrape_malabar),
+            ('shopsy', 'Shopsy', self.scrape_shopsy),
+            ('flipkart', 'Flipkart', self.scrape_flipkart),
+            ('amazon', 'Amazon', self.scrape_amazon),
+            ('tatacliq', 'Tata CLiQ', self.scrape_tatacliq),
         ]
 
         if sites:

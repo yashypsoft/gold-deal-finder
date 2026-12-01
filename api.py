@@ -631,6 +631,10 @@ class ScanProgressManager:
             "josalukkas": {"key": "josalukkas", "name": "Jos Alukkas", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
             "joyalukkas": {"key": "joyalukkas", "name": "Joyalukkas", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
             "malabar": {"key": "malabar", "name": "Malabar Gold", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
+            "shopsy": {"key": "shopsy", "name": "Shopsy", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
+            "flipkart": {"key": "flipkart", "name": "Flipkart", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
+            "amazon": {"key": "amazon", "name": "Amazon", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
+            "tatacliq": {"key": "tatacliq", "name": "Tata CLiQ", "status": "pending", "count": 0, "duration": 0, "message": "Pending"},
         }
         if selected_keys:
             selected_set = {k.lower().strip() for k in selected_keys if k and k.strip()}
@@ -713,12 +717,17 @@ class ScanProgressManager:
                 return self._to_dict_unlocked()
 
             # Default to all stores EXCEPT bhima (slow page-by-page) if not specified
+            default_sites = [
+                "ajio", "myntra", "candere", "tanishq", "mmtc",
+                "josalukkas", "joyalukkas", "malabar",
+                "shopsy", "flipkart", "amazon", "tatacliq",
+            ]
             if sites is None:
-                chosen_sites = ["ajio", "myntra", "candere", "tanishq", "mmtc", "josalukkas", "joyalukkas", "malabar"]
+                chosen_sites = default_sites
             else:
                 chosen_sites = [s.lower().strip() for s in sites if s and s.strip()]
                 if not chosen_sites:
-                    chosen_sites = ["ajio", "myntra", "candere", "tanishq", "mmtc", "josalukkas", "joyalukkas", "malabar"]
+                    chosen_sites = default_sites
 
             now = datetime.utcnow()
             self.scan_id = now.strftime("%Y%m%d_%H%M%S")
@@ -753,7 +762,7 @@ class ScanProgressManager:
 
                 # Merge with latest_scan.json if it exists so un-scraped stores aren't lost
                 latest_filename = DATA_DIR / "latest_scan.json"
-                if latest_filename.exists() and len(chosen_sites) < 9:
+                if latest_filename.exists() and len(chosen_sites) < 13:
                     try:
                         with open(latest_filename, "r") as lf:
                             old_latest = json.load(lf)
@@ -781,6 +790,14 @@ class ScanProgressManager:
                                 scraped_sources.add("myntra")
                             if "tanishq" in s_name:
                                 scraped_sources.add("tanishq")
+                            if "shopsy" in s_name:
+                                scraped_sources.add("shopsy")
+                            if "flipkart" in s_name:
+                                scraped_sources.add("flipkart")
+                            if "amazon" in s_name:
+                                scraped_sources.add("amazon")
+                            if "tatacliq" in s_name or "tata cliq" in s_name:
+                                scraped_sources.update(["tatacliq", "tata cliq"])
 
                         preserved_products = [
                             p for p in old_products 

@@ -222,9 +222,13 @@
                 { key: 'mmtc', name: 'MMTC-PAMP', speed: 'fast', desc: 'Pure 999.9 Bullion (~3s)', icon: 'fa-coins' },
                 { key: 'josalukkas', name: 'Jos Alukkas', speed: 'fast', desc: 'Official Store (~3s)', icon: 'fa-sparkles' },
                 { key: 'malabar', name: 'Malabar Gold', speed: 'fast', desc: 'Official Pan-India (~4s)', icon: 'fa-certificate' },
+                { key: 'shopsy', name: 'Shopsy', speed: 'fast', desc: 'Flipkart Value Marketplace (~3s)', icon: 'fa-store' },
+                { key: 'flipkart', name: 'Flipkart', speed: 'fast', desc: 'Flipkart Bullion (~3s)', icon: 'fa-cart-shopping' },
+                { key: 'amazon', name: 'Amazon', speed: 'fast', desc: 'Amazon India Bullion (~5s)', icon: 'fa-box-open' },
+                { key: 'tatacliq', name: 'Tata CLiQ', speed: 'fast', desc: 'Tata CLiQ Gold Coins & Bars (~3s)', icon: 'fa-award' },
                 { key: 'bhima', name: 'Bhima Gold', speed: 'slow', desc: 'Slow Pagination (multi-page)', icon: 'fa-hourglass-half' }
             ],
-            selectedScanSites: ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar'],
+            selectedScanSites: ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar', 'shopsy', 'flipkart', 'amazon', 'tatacliq'],
 
             scanProgress: {
                 active: false,
@@ -291,7 +295,7 @@
 
         computed: {
             isDefaultPresetActive() {
-                const defaultKeys = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar'];
+                const defaultKeys = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar', 'shopsy', 'flipkart', 'amazon', 'tatacliq'];
                 if (this.selectedScanSites.length !== defaultKeys.length) return false;
                 return defaultKeys.every(k => this.selectedScanSites.includes(k));
             },
@@ -1288,7 +1292,7 @@
             },
 
             selectDefaultScanSites() {
-                this.selectedScanSites = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar'];
+                this.selectedScanSites = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar', 'shopsy', 'flipkart', 'amazon', 'tatacliq'];
                 this.saveSelectedScanSites();
             },
 
@@ -1330,7 +1334,7 @@
             },
 
             async startNewScan(siteKeys) {
-                const defaultSites = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar'];
+                const defaultSites = ['joyalukkas', 'ajio', 'myntra', 'candere', 'tanishq', 'mmtc', 'josalukkas', 'malabar', 'shopsy', 'flipkart', 'amazon', 'tatacliq'];
                 const sitesToScrape = (Array.isArray(siteKeys) && siteKeys.length > 0)
                     ? siteKeys
                     : (this.selectedScanSites.length > 0 ? this.selectedScanSites : defaultSites);

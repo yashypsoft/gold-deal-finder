@@ -64,7 +64,7 @@ class TestAPIEndpoints(unittest.TestCase):
         from api import scan_manager
         # Check all known sites
         all_sites = scan_manager._init_sites(selected_keys=None)
-        self.assertEqual(len(all_sites), 9)
+        self.assertEqual(len(all_sites), 13)
 
         # Check selective subset (e.g. only Joyalukkas)
         selective = scan_manager._init_sites(selected_keys=["joyalukkas"])
@@ -72,10 +72,14 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertIn("joyalukkas", selective)
         self.assertNotIn("bhima", selective)
 
-        # Check default 8 stores (excluding bhima)
-        default_keys = ["ajio", "myntra", "candere", "tanishq", "mmtc", "josalukkas", "joyalukkas", "malabar"]
+        # Check default 12 stores (excluding bhima)
+        default_keys = [
+            "ajio", "myntra", "candere", "tanishq", "mmtc",
+            "josalukkas", "joyalukkas", "malabar",
+            "shopsy", "flipkart", "amazon", "tatacliq",
+        ]
         filtered_default = scan_manager._init_sites(selected_keys=default_keys)
-        self.assertEqual(len(filtered_default), 8)
+        self.assertEqual(len(filtered_default), 12)
         self.assertNotIn("bhima", filtered_default)
 
     def test_gold_scraper_scrape_all_accepts_sites(self):
