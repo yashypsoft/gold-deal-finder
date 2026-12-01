@@ -82,6 +82,7 @@ scan_lock = asyncio.Lock()
 last_scan_time: datetime | None = None
 last_fetched_at: Optional[str] = None
 _hourly_task: Optional[asyncio.Task] = None
+IST = timezone(timedelta(hours=5, minutes=30))
 SCAN_COOLDOWN = timedelta(minutes=SCAN_COOLDOWN_MINUTES) if SCAN_COOLDOWN_MINUTES > 0 else None
 TIMESTAMP_PATTERN = re.compile(r"(\d{8}_\d{6}|\d{8}_\d{4})")
 
@@ -765,7 +766,7 @@ class ScanProgressManager:
             # Recalculate total products
             self.total_products = sum(s.get("count", 0) for s in self.sites.values())
             self.logs.append({
-                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
                 "site": self.sites.get(site_key, {}).get("name", site_key),
                 "type": log_type,
                 "message": message or f"{site_key}: {status}"
@@ -774,7 +775,7 @@ class ScanProgressManager:
                 self.logs.pop(0)
 
     def _to_dict_unlocked(self) -> Dict[str, Any]:
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         if self.started_at:
             if self.status == "running":
                 elapsed = max(0.0, round((now - self.started_at).total_seconds(), 1))
@@ -829,7 +830,7 @@ class ScanProgressManager:
                 if not chosen_sites:
                     chosen_sites = default_sites
 
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
             self.scan_id = now.strftime("%Y%m%d_%H%M%S")
             self.status = "running"
             self.started_at = now
@@ -841,7 +842,7 @@ class ScanProgressManager:
             num_stores = len(self.sites)
             store_names = ", ".join(s["name"] for s in self.sites.values())
             self.logs = [{
-                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
                 "site": "System",
                 "type": "info",
                 "message": f"Scan #{self.scan_id} initiated for {num_stores} stores ({store_names})..."
@@ -854,7 +855,7 @@ class ScanProgressManager:
                 
                 filename = DATA_DIR / f"scan_results_{self.scan_id}.json"
                 scan_data = {
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "total_products": len(products),
                     "products": products,
                 }
@@ -905,7 +906,7 @@ class ScanProgressManager:
                         ]
                         merged_products = products + preserved_products
                         save_results(latest_filename, {
-                            "timestamp": datetime.utcnow().isoformat(),
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
                             "total_products": len(merged_products),
                             "products": merged_products,
                         })
@@ -920,11 +921,11 @@ class ScanProgressManager:
 
                 with self._lock:
                     self.status = "completed"
-                    self.completed_at = datetime.utcnow()
+                    self.completed_at = datetime.now(timezone.utc)
                     self.total_products = len(products)
                     self.current_site = "Completed"
                     self.logs.append({
-                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
                         "site": "System",
                         "type": "success",
                         "message": f"Scan completed! Saved {len(products)} products across {num_stores} stores."
