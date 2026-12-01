@@ -1,3 +1,4 @@
+import html as html_lib
 import json
 import os
 import socket
@@ -25,6 +26,9 @@ _EXCLUDE_PATTERNS = [
     r'lobster closure',
     r'stone[- ]studded',
     r'beaded multi',
+    r'e[- ]?gift\s*card',
+    r'gift\s*card',
+    r'gift\s*voucher',
 ]
 _EXCLUDE_RE = re.compile('|'.join(_EXCLUDE_PATTERNS), re.IGNORECASE)
  
@@ -204,10 +208,10 @@ class GoldScraper:
             return None
         text_lower = text.lower()
         purity_patterns = [
-            (r'24\s*kt|24\s*karat|\b999(?:\.9)?\b|24k|\b24\s*ct\b', '24K'),
-            (r'22\s*kt|22\s*karat|\b916\b|22k|\b22\s*ct\b', '22K'),
-            (r'18\s*kt|18\s*karat|\b750\b|18k|\b18\s*ct\b', '18K'),
-            (r'14\s*kt|14\s*karat|\b585\b|14k|\b14\s*ct\b', '14K'),
+            (r'24\s*(?:\([^)]*\)\s*)?(?:kt|karat|carat|ct|k)\b|\b999(?:\.?9)?\b|\b99\.9\d?\s*%', '24K'),
+            (r'22\s*(?:\([^)]*\)\s*)?(?:kt|karat|carat|ct|k)\b|\b916\b|\b91\.6\d?\s*%', '22K'),
+            (r'18\s*(?:\([^)]*\)\s*)?(?:kt|karat|carat|ct|k)\b|\b750\b|\b75(?:\.0)?\s*%', '18K'),
+            (r'14\s*(?:\([^)]*\)\s*)?(?:kt|karat|carat|ct|k)\b|\b585\b|\b58\.5\s*%', '14K'),
             (r'\b995\b', '995'),
         ]
         for pattern, purity_value in purity_patterns:
@@ -231,9 +235,20 @@ class GoldScraper:
     
         # ── PURITY ───────────────────────────────────────────────────────────────
         purity = self.extract_purity(title)
-    
+
+        def resolve_purity(current: Optional[str]) -> Optional[str]:
+            if current:
+                return current
+            if default_purity:
+                return default_purity
+            if any(k in title_lower for k in ['coin', 'bar', 'biscuit', 'ingot', 'bullion', 'sovereign', 'lakshmi', 'ganesh', 'victoria', 'pamp']):
+                return '24K'
+            if 'gold' in title_lower:
+                return '22K'
+            return None
+
         # ── WEIGHT ───────────────────────────────────────────────────────────────
-        PURITY_NUMBERS = {24, 22, 18, 14, 999, 916, 750, 585, 995}
+        PURITY_NUMBERS = {24, 22, 18, 14, 999, 9999, 916, 750, 585, 995}
     
         def is_valid_weight(n: float) -> bool:
             return n not in PURITY_NUMBERS and 0.001 <= n <= 10_000
@@ -241,7 +256,7 @@ class GoldScraper:
         # Parentheses resolving (e.g., "(2gm x 3)", "(2gm + 1gm)")
         for paren_content in re.findall(r'\(([^)]+)\)', title_lower):
             # Check if it has a multiplication pattern like "2gm x 3" or "2g * 3"
-            mult_match = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g)?\s*(?:x|\*)\s*(\d+)', paren_content)
+            mult_match = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g)?\s*(?:x|\*)\s*(\d+)', paren_content)
             if mult_match:
                 each_w = float(mult_match.group(1))
                 count = int(mult_match.group(2))
@@ -250,39 +265,39 @@ class GoldScraper:
                 # Check for a matching outside weight
                 title_without_paren = re.sub(r'\([^)]+\)', ' ', title_lower)
                 outside_weights = []
-                for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', title_without_paren):
+                for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', title_without_paren):
                     w = float(w_match.group(1))
                     if is_valid_weight(w):
                         outside_weights.append(w)
                 
                 for ow in outside_weights:
                     if abs(ow - calculated_total) < 0.01:
-                        return purity, ow
+                        return resolve_purity(purity), ow
                 
                 if is_valid_weight(calculated_total):
-                    return purity, calculated_total
+                    return resolve_purity(purity), calculated_total
     
             # Check if it has an addition pattern like "2gm + 1gm"
             if '+' in paren_content:
-                inside_weights = [float(w) for w in re.findall(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', paren_content)]
+                inside_weights = [float(w) for w in re.findall(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', paren_content)]
                 if inside_weights:
                     calculated_total = sum(inside_weights)
                     title_without_paren = re.sub(r'\([^)]+\)', ' ', title_lower)
                     outside_weights = []
-                    for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', title_without_paren):
+                    for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', title_without_paren):
                         w = float(w_match.group(1))
                         if is_valid_weight(w):
                             outside_weights.append(w)
                     
                     for ow in outside_weights:
                         if abs(ow - calculated_total) < 0.01:
-                            return purity, ow
+                            return resolve_purity(purity), ow
                     
                     if is_valid_weight(calculated_total):
-                        return purity, calculated_total
+                        return resolve_purity(purity), calculated_total
     
         # Check for multiplication pattern outside parentheses (e.g. "2gm x 3")
-        mult_match = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g)?\s*(?:x|\*)\s*(\d+)', title_lower)
+        mult_match = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g)?\s*(?:x|\*)\s*(\d+)', title_lower)
         if mult_match:
             each_w = float(mult_match.group(1))
             count = int(mult_match.group(2))
@@ -291,48 +306,48 @@ class GoldScraper:
             span = mult_match.span()
             title_stripped = title_lower[:span[0]] + " " + title_lower[span[1]:]
             other_weights = []
-            for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', title_stripped):
+            for w_match in re.finditer(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', title_stripped):
                 w = float(w_match.group(1))
                 if is_valid_weight(w):
                     other_weights.append(w)
             
             for ow in other_weights:
                 if abs(ow - calculated_total) < 0.01:
-                    return purity, ow
+                    return resolve_purity(purity), ow
             
             if is_valid_weight(calculated_total):
-                return purity, calculated_total
+                return resolve_purity(purity), calculated_total
     
         # CASE 2: Plus sums outside parentheses (e.g., "1gm + 1gm")
         if '+' in title_lower:
             parts = re.split(r'\s*\+\s*', title_lower)
             plus_weights = []
             for part in parts:
-                m = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', part)
+                m = re.search(r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', part)
                 if m:
                     w = float(m.group(1))
                     if is_valid_weight(w):
                         plus_weights.append(w)
             if plus_weights:
-                return purity, sum(plus_weights)
+                return resolve_purity(purity), sum(plus_weights)
     
         # CASE 3: Hyphen before weight "Coin-1gm" "Coin- 0.500 gm"
-        hyphen_match = re.search(r'-\s*(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|g(?!\w))\b', title_lower)
+        hyphen_match = re.search(r'-\s*(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg|g(?!\w))\b', title_lower)
         if hyphen_match:
             w = float(hyphen_match.group(1))
             if is_valid_weight(w):
-                return purity, w
+                return resolve_purity(purity), w
     
         # CASE 4: Milligrams "100 Mg"
         mg_match = re.search(r'(\d+\.?\d*)\s*mg\b', title_lower)
         if mg_match:
             w_mg = float(mg_match.group(1))
             if 0.001 <= w_mg <= 10_000:
-                return purity, round(w_mg / 1000, 6)
+                return resolve_purity(purity), round(w_mg / 1000, 6)
     
         # CASE 5: General patterns
         weight_patterns = [
-            r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr)\b',   # "1 Gms", "5 Gram", "0.5 gm"
+            r'(\d+\.?\d*)\s*(?:grams?|gms?|gm|gr|gg)\b',   # "1 Gms", "5 Gram", "0.5 gm", "10GG"
             r'(\d+\.?\d*)\s*g(?!\w)',                      # "1G", "0.3g", "0.25G"
         ]
         all_weights = []
@@ -350,26 +365,10 @@ class GoldScraper:
                     continue
     
         if all_weights:
-            # If purity wasn't explicitly mentioned in the title, check product context
-            if not purity:
-                if default_purity:
-                    purity = default_purity
-                elif any(k in title_lower for k in ['coin', 'bar', 'biscuit', 'ingot', 'bullion', 'sovereign', 'lakshmi', 'ganesh', 'victoria', 'pamp']):
-                    purity = '24K'
-                elif 'gold' in title_lower:
-                    purity = '22K'
             # Return first weight as total weight
-            return purity, all_weights[0]
+            return resolve_purity(purity), all_weights[0]
 
-        if not purity:
-            if default_purity:
-                purity = default_purity
-            elif any(k in title_lower for k in ['coin', 'bar', 'biscuit', 'ingot', 'bullion', 'sovereign', 'lakshmi', 'ganesh', 'victoria', 'pamp']):
-                purity = '24K'
-            elif 'gold' in title_lower:
-                purity = '22K'
-
-        return purity, None
+        return resolve_purity(purity), None
     
     
     def determine_product_type(self, title: str, description: str = "") -> str:
@@ -1965,7 +1964,7 @@ class GoldScraper:
                         brand = 'Amazon'
                         title = h2_texts[0]
 
-                    title = ' '.join(title.split())
+                    title = html_lib.unescape(' '.join(title.split()))
                     if 'silver' in title.lower() or not is_real_gold_product(title):
                         continue
 
