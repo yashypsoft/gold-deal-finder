@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
@@ -54,7 +54,7 @@ for directory in (STATIC_DIR, DATA_DIR, TEMPLATES_DIR, CACHE_DIR):
     directory.mkdir(exist_ok=True)
 
 app = FastAPI(title="Gold Deal Finder", version="3.0.0")
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -157,6 +157,19 @@ def get_cached_response(cache_key: str) -> Optional[Any]:
 
 def set_cached_response(cache_key: str, data: Any) -> None:
     response_cache[cache_key] = (data, now_ts())
+
+
+def get_cached_gzip_response(cache_key: str, data: Any, request: Optional[Request]) -> Any:
+    """Return a pre-compressed gzip Response for HTTP clients accepting gzip, avoiding per-request CPU."""
+    if request is None or "gzip" not in request.headers.get("accept-encoding", "").lower():
+        return data
+    gz_key = f"{cache_key}__gz"
+    gz_bytes = get_cached_response(gz_key)
+    if gz_bytes is None:
+        raw = json.dumps(data, default=str).encode("utf-8")
+        gz_bytes = gzip.compress(raw, compresslevel=4)
+        set_cached_response(gz_key, gz_bytes)
+    return Response(content=gz_bytes, media_type="application/json", headers={"Content-Encoding": "gzip"})
 
 
 def error_detail(code: str, message: str, **extra: Any) -> Dict[str, Any]:
@@ -620,11 +633,11 @@ def _recalc_product_metrics(p: Dict[str, Any], lowest_24k: float, lowest_22k: fl
 
 
 @app.get("/api/v1/historical/scan/{scan_id}")
-async def get_specific_scan(scan_id: str):
+async def get_specific_scan(scan_id: str, request: Request = None):
     cache_key = get_cache_key("specific_scan", scan_id=scan_id)
     cached = get_cached_response(cache_key)
     if cached is not None:
-        return cached
+        return get_cached_gzip_response(cache_key, cached, request)
 
     file_path = resolve_scan_file(scan_id)
     if not file_path:
@@ -653,7 +666,7 @@ async def get_specific_scan(scan_id: str):
     if isinstance(scan_data, dict):
         scan_data["last_fetched_at"] = last_fetched_at
     set_cached_response(cache_key, scan_data)
-    return scan_data
+    return get_cached_gzip_response(cache_key, scan_data, request)
 
 
 @app.get("/api/v1/historical/timeline")
@@ -1567,7 +1580,8 @@ async def calculate_card_stack(req: CardStackRequest):
 @app.get("/api/v1/arbitrage/sub-spot")
 async def get_sub_spot_radar(
     user_id: Optional[str] = None,
-    min_spread: Optional[float] = 0.0
+    min_spread: Optional[float] = 0.0,
+    request: Request = None,
 ):
     """
     Sub-Spot Arbitrage Radar: Identifies products trading below wholesale spot rates
@@ -1577,7 +1591,7 @@ async def get_sub_spot_radar(
     cache_key = get_cache_key("sub_spot_radar", user_id=actual_user_id or "all")
     cached = get_cached_response(cache_key)
     if cached is not None:
-        return cached
+        return get_cached_gzip_response(cache_key, cached, request)
 
     # Fetch latest products
     scan_files = get_all_scan_files()
@@ -1590,15 +1604,16 @@ async def get_sub_spot_radar(
     # If user has specific cards saved, personalize stacking
     user_cards = db_manager.get_user_cards(actual_user_id) if actual_user_id else None
 
-    # Run arbitrage evaluation
-    radar_data = arbitrage_engine.process_catalog_arbitrage(
+    # Run arbitrage evaluation off the event loop (skip heavy DB writes on read)
+    radar_data = await asyncio.to_thread(
+        arbitrage_engine.process_catalog_arbitrage,
         products=products,
         user_card_ids=user_cards,
-        save_to_db=True
+        save_to_db=False,
     )
 
     set_cached_response(cache_key, radar_data)
-    return radar_data
+    return get_cached_gzip_response(cache_key, radar_data, request)
 
 
 @app.get("/api/v1/sgb/screener")
@@ -1609,13 +1624,13 @@ async def get_sgb_screener(min_discount: Optional[float] = Query(-10.0)):
     if cached is not None:
         return cached
 
-    tranches = sgb_screener.scan_all_tranches()
+    tranches = await asyncio.to_thread(sgb_screener.scan_all_tranches)
     filtered = [t for t in tranches if t["discount_to_spot_pct"] >= (min_discount or -10.0)]
 
     response = {
         "status": "success",
         "count": len(filtered),
-        "spot_gold_999": sgb_screener.get_live_spot_gold_rate(),
+        "spot_gold_999": await asyncio.to_thread(sgb_screener.get_live_spot_gold_rate),
         "top_discount_tranche": filtered[0] if filtered else None,
         "tranches": filtered
     }
