@@ -1788,79 +1788,111 @@ class GoldScraper:
         except Exception:
             return None
 
-    def scrape_shopsy(self) -> List[Dict]:
-        print("🔄 Scraping Shopsy...")
-        products = []
+    def _fetch_flipkart_style_pages(
+        self,
+        url_template: str,
+        extract_slots_fn,
+        source: str,
+        base_domain: str,
+        max_pages: int = 20,
+    ) -> List[Dict]:
+        """Shared paginated concurrent fetcher for Shopsy and Flipkart."""
+        products: List[Dict] = []
         seen_urls = set()
         try:
             from curl_cffi import requests as c_requests
             warp = self._get_warp_proxies()
             proxies_list: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
-            for page in range(1, 4):
-                url = f"https://www.shopsy.in/search?q=gold%20coin&page={page}"
-                slots = []
-                for px in proxies_list:
-                    try:
-                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, timeout=15)
-                        if r.status_code == 200:
-                            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text)
-                            if m:
-                                data = json.loads(m.group(1))
-                                slots = data.get('props', {}).get('pageProps', {}).get('initialState', {}).get('pageData', {}).get('RESPONSE', {}).get('slots', [])
-                                if slots:
-                                    break
-                    except Exception:
-                        continue
-                if not slots:
-                    break
+
+            active_proxy: Optional[Dict[str, str]] = None
+            p1_slots: List[Dict] = []
+            detected_pages = max_pages
+
+            for px in proxies_list:
+                try:
+                    r = c_requests.Session(impersonate='chrome136', proxies=px).get(url_template.format(page=1), timeout=15)
+                    if r.status_code == 200:
+                        slots = extract_slots_fn(r.text)
+                        if slots:
+                            p1_slots = slots
+                            active_proxy = px
+                            m_tot = re.search(r'Page\s+\d+\s+of\s+(\d+)', r.text)
+                            if m_tot:
+                                detected_pages = min(max_pages, int(m_tot.group(1)))
+                            break
+                except Exception:
+                    continue
+
+            if not p1_slots:
+                return products
+
+            all_slots: List[List[Dict]] = [p1_slots]
+
+            def fetch_page(page_num: int) -> List[Dict]:
+                try:
+                    r = c_requests.Session(impersonate='chrome136', proxies=active_proxy).get(url_template.format(page=page_num), timeout=15)
+                    if r.status_code == 200:
+                        return extract_slots_fn(r.text)
+                except Exception:
+                    pass
+                return []
+
+            if detected_pages > 1:
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    futures = [ex.submit(fetch_page, p) for p in range(2, detected_pages + 1)]
+                    for f in as_completed(futures):
+                        slots = f.result()
+                        if slots:
+                            all_slots.append(slots)
+
+            for slots in all_slots:
                 for slot in slots:
                     for item in slot.get('widget', {}).get('data', {}).get('products', []) or []:
                         val = (item.get('productInfo') or {}).get('value') or {}
-                        parsed = self._parse_flipkart_product(val, 'Shopsy', 'https://www.shopsy.in')
+                        parsed = self._parse_flipkart_product(val, source, base_domain)
                         if parsed and parsed['url'] not in seen_urls:
                             seen_urls.add(parsed['url'])
                             products.append(parsed)
         except Exception as e:
-            print(f"Shopsy scraping error: {e}")
+            print(f"{source} scraping error: {e}")
 
+        return products
+
+    def scrape_shopsy(self) -> List[Dict]:
+        print("🔄 Scraping Shopsy...")
+        def extract_shopsy_slots(html_text: str) -> List[Dict]:
+            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html_text)
+            if not m:
+                return []
+            data = json.loads(m.group(1))
+            return data.get('props', {}).get('pageProps', {}).get('initialState', {}).get('pageData', {}).get('RESPONSE', {}).get('slots', [])
+
+        products = self._fetch_flipkart_style_pages(
+            "https://www.shopsy.in/search?q=gold%20coin&page={page}",
+            extract_shopsy_slots,
+            "Shopsy",
+            "https://www.shopsy.in",
+            max_pages=15,
+        )
         print(f"✅ Shopsy total: {len(products)}")
         return products
 
     def scrape_flipkart(self) -> List[Dict]:
         print("🔄 Scraping Flipkart...")
-        products = []
-        seen_urls = set()
-        try:
-            from curl_cffi import requests as c_requests
-            warp = self._get_warp_proxies()
-            proxies_list: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
-            for page in range(1, 4):
-                url = f"https://www.flipkart.com/search?q=gold%20coin&otracker=search&otracker1=search&marketplace=FLIPKART&as-show=on&as=off&page={page}"
-                slots = []
-                for px in proxies_list:
-                    try:
-                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, timeout=15)
-                        if r.status_code == 200:
-                            m = re.search(r'window\.__INITIAL_STATE__\s*=\s*(\{.*?\});\s*</script>', r.text, re.DOTALL)
-                            if m:
-                                data = json.loads(m.group(1))
-                                slots = data.get('pageDataV4', {}).get('page', {}).get('data', {}).get('10003', [])
-                                if slots:
-                                    break
-                    except Exception:
-                        continue
-                if not slots:
-                    break
-                for slot in slots:
-                    for item in slot.get('widget', {}).get('data', {}).get('products', []) or []:
-                        val = (item.get('productInfo') or {}).get('value') or {}
-                        parsed = self._parse_flipkart_product(val, 'Flipkart', 'https://www.flipkart.com')
-                        if parsed and parsed['url'] not in seen_urls:
-                            seen_urls.add(parsed['url'])
-                            products.append(parsed)
-        except Exception as e:
-            print(f"Flipkart scraping error: {e}")
+        def extract_flipkart_slots(html_text: str) -> List[Dict]:
+            m = re.search(r'window\.__INITIAL_STATE__\s*=\s*(\{.*?\});\s*</script>', html_text, re.DOTALL)
+            if not m:
+                return []
+            data = json.loads(m.group(1))
+            return data.get('pageDataV4', {}).get('page', {}).get('data', {}).get('10003', [])
 
+        products = self._fetch_flipkart_style_pages(
+            "https://www.flipkart.com/search?q=gold%20coin&otracker=search&otracker1=search&marketplace=FLIPKART&as-show=on&as=off&page={page}",
+            extract_flipkart_slots,
+            "Flipkart",
+            "https://www.flipkart.com",
+            max_pages=20,
+        )
         print(f"✅ Flipkart total: {len(products)}")
         return products
 
@@ -1876,20 +1908,42 @@ class GoldScraper:
                 'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'accept-language': 'en-IN,en-GB;q=0.9,en;q=0.8',
             }
-            for page in range(1, 4):
-                url = f"https://www.amazon.in/s?k=gold+coin&crid=398ZN2L1A9EDN&sprefix=gold+coin%2Caps%2C296&ref=nb_sb_noss_2&page={page}"
-                html = ""
-                for px in proxies_list:
-                    try:
-                        r = c_requests.Session(impersonate='chrome136', proxies=px).get(url, headers=headers, timeout=15)
-                        if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
-                            html = r.text
-                            break
-                    except Exception:
-                        continue
-                if not html:
-                    break
+            base_url = "https://www.amazon.in/s?k=gold+coin&crid=398ZN2L1A9EDN&sprefix=gold+coin%2Caps%2C296&ref=nb_sb_noss_2&page={page}"
 
+            active_proxy: Optional[Dict[str, str]] = None
+            html_pages: List[str] = []
+            total_pages = 1
+            for px in proxies_list:
+                try:
+                    r = c_requests.Session(impersonate='chrome136', proxies=px).get(base_url.format(page=1), headers=headers, timeout=15)
+                    if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
+                        html_pages.append(r.text)
+                        active_proxy = px
+                        page_nums = [int(p) for p in re.findall(r'class="s-pagination-item[^"]*"[^>]*>(\d+)<', r.text)]
+                        if page_nums:
+                            total_pages = min(20, max(page_nums))
+                        break
+                except Exception:
+                    continue
+
+            if total_pages > 1 and html_pages:
+                def fetch_amazon_page(page_num: int) -> str:
+                    try:
+                        r = c_requests.Session(impersonate='chrome136', proxies=active_proxy).get(base_url.format(page=page_num), headers=headers, timeout=15)
+                        if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
+                            return r.text
+                    except Exception:
+                        pass
+                    return ""
+
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    futures = [ex.submit(fetch_amazon_page, p) for p in range(2, total_pages + 1)]
+                    for f in as_completed(futures):
+                        res_html = f.result()
+                        if res_html:
+                            html_pages.append(res_html)
+
+            for html in html_pages:
                 blocks = html.split('data-component-type="s-search-result"')
                 for idx in range(1, len(blocks)):
                     block = blocks[idx]
@@ -1971,23 +2025,38 @@ class GoldScraper:
             'origin': 'https://www.tatacliq.com',
             'referer': 'https://www.tatacliq.com/',
         }
+        api_template = (
+            "https://searchbff.tatacliq.com/products/mpl/search"
+            "?searchText=coins%2C%20bars%2C%20stones-gold%3Arelevance%3Alist%3AlistId_9b76631e219841459f507c6d3c376cc6%3AinStockFlag%3Atrue%3Acategory%3AMSH2010102"
+            "&isKeywordRedirect=false&isKeywordRedirectEnabled=true&channel=WEB&isMDE=true&isTextSearch=false&isFilter=false&qc=false&page={page}&pageSize=40"
+        )
         try:
             from curl_cffi import requests as c_requests
-            session = c_requests.Session(impersonate='chrome136')
-            for page in range(0, 3):
-                api_url = (
-                    "https://searchbff.tatacliq.com/products/mpl/search"
-                    "?searchText=coins%2C%20bars%2C%20stones-gold%3Arelevance%3Alist%3AlistId_9b76631e219841459f507c6d3c376cc6%3AinStockFlag%3Atrue%3Acategory%3AMSH2010102"
-                    f"&isKeywordRedirect=false&isKeywordRedirectEnabled=true&channel=WEB&isMDE=true&isTextSearch=false&isFilter=false&qc=false&page={page}&pageSize=40"
-                )
-                r = session.get(api_url, headers=headers, timeout=15)
-                if r.status_code != 200:
-                    break
-                items = r.json().get('searchresult', [])
-                if not items:
-                    break
+            r0 = c_requests.Session(impersonate='chrome136').get(api_template.format(page=0), headers=headers, timeout=15)
+            if r0.status_code != 200:
+                print(f"✅ Tata CLiQ total: 0")
+                return products
 
-                for item in items:
+            d0 = r0.json()
+            all_items: List[Dict] = list(d0.get('searchresult', []))
+            total_pages = min(30, int((d0.get('pagination') or {}).get('totalPages') or 1))
+
+            if total_pages > 1:
+                def fetch_tatacliq_page(page_num: int) -> List[Dict]:
+                    try:
+                        r = c_requests.Session(impersonate='chrome136').get(api_template.format(page=page_num), headers=headers, timeout=15)
+                        if r.status_code == 200:
+                            return r.json().get('searchresult', [])
+                    except Exception:
+                        pass
+                    return []
+
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    futures = [ex.submit(fetch_tatacliq_page, p) for p in range(1, total_pages)]
+                    for f in as_completed(futures):
+                        all_items.extend(f.result())
+
+            for item in all_items:
                     if item.get('inStockFlag') is False:
                         continue
                     title = (item.get('productname') or '').strip()
