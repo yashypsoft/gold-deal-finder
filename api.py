@@ -188,6 +188,23 @@ def get_all_scan_files() -> List[Path]:
     return sorted(scan_files, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
+def prune_historical_scans(keep: int = 1) -> int:
+    """Delete older scan_results_* archive files, keeping only the most recent `keep` files."""
+    archive_files = sorted(
+        list(DATA_DIR.glob("scan_results_*.json")) + list(DATA_DIR.glob("scan_results_*.json.gz")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for old_file in archive_files[max(0, keep):]:
+        try:
+            old_file.unlink()
+            removed += 1
+        except Exception as exc:
+            logger.warning(f"Failed to remove old scan archive {old_file}: {exc}")
+    return removed
+
+
 def extract_scan_id(file_path: Path) -> str:
     name = file_path.name
     if name.endswith(".json.gz"):
@@ -860,6 +877,7 @@ class ScanProgressManager:
                     "products": products,
                 }
                 save_results(filename, scan_data)
+                prune_historical_scans(keep=1)
 
                 # Merge with latest_scan.json if it exists so un-scraped stores aren't lost
                 latest_filename = DATA_DIR / "latest_scan.json"
