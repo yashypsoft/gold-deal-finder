@@ -43,7 +43,10 @@
             sgbTranches: [],
             topSgbTranche: null,
             sgbLoading: false,
-            sgbMinDiscount: -5,
+            sgbMinDiscount: -10,
+            sgbLastFetchedAt: null,
+            sgbNseTimestamp: null,
+            sgbDataSource: '',
             userIsPro: localStorage.getItem('goldUserIsPro') === 'true',
             userTier: localStorage.getItem('goldUserTier') || 'FREE',
             showProModal: false,
@@ -1844,13 +1847,20 @@
                 }
             },
 
-            async fetchSGBScreener() {
+            async fetchSGBScreener(forceRefresh = false) {
                 this.sgbLoading = true;
                 try {
-                    const res = await axios.get(`/api/v1/sgb/screener?min_discount=${this.sgbMinDiscount}`);
+                    const refreshParam = forceRefresh === true ? '&refresh=true' : '';
+                    const res = await axios.get(`/api/v1/sgb/screener?min_discount=${this.sgbMinDiscount}${refreshParam}`);
                     if (res.data && res.data.tranches) {
                         this.sgbTranches = res.data.tranches;
                         this.topSgbTranche = res.data.top_discount_tranche || null;
+                        this.sgbLastFetchedAt = res.data.last_fetched_at || null;
+                        this.sgbNseTimestamp = res.data.nse_timestamp || null;
+                        this.sgbDataSource = res.data.data_source || 'NSE India Live';
+                    }
+                    if (forceRefresh === true) {
+                        this.showNotification('Live SGB market data refreshed', 'success');
                     }
                 } catch (e) {
                     console.error('Error fetching SGB screener:', e);

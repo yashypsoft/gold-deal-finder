@@ -1636,25 +1636,41 @@ async def get_sub_spot_radar(
 
 
 @app.get("/api/v1/sgb/screener")
-async def get_sgb_screener(min_discount: Optional[float] = Query(-10.0)):
+async def get_sgb_screener(
+    min_discount: Optional[float] = Query(-10.0),
+    refresh: bool = Query(False, description="Force refresh live NSE SGB data"),
+):
     """Live Sovereign Gold Bond secondary market discount and YTM screener."""
-    cache_key = get_cache_key("sgb_screener", min_discount=min_discount)
-    cached = get_cached_response(cache_key)
-    if cached is not None:
-        return cached
+    raw_cache_key = get_cache_key("sgb_tranches_all")
+    if refresh:
+        response_cache.pop(raw_cache_key, None)
 
-    tranches = await asyncio.to_thread(sgb_screener.scan_all_tranches)
-    filtered = [t for t in tranches if t["discount_to_spot_pct"] >= (min_discount or -10.0)]
+    cached_bundle = get_cached_response(raw_cache_key)
+    if cached_bundle is None:
+        tranches = await asyncio.to_thread(sgb_screener.scan_all_tranches)
+        spot_rate = await asyncio.to_thread(sgb_screener.get_live_spot_gold_rate)
+        cached_bundle = {
+            "tranches": tranches,
+            "spot_gold_999": spot_rate,
+            "last_fetched_at": sgb_screener.last_fetched_at or datetime.now(timezone.utc).isoformat(),
+            "nse_timestamp": sgb_screener.last_nse_timestamp,
+            "data_source": sgb_screener.data_source,
+        }
+        set_cached_response(raw_cache_key, cached_bundle)
 
-    response = {
+    threshold = -10.0 if min_discount is None else min_discount
+    filtered = [t for t in cached_bundle["tranches"] if t["discount_to_spot_pct"] >= threshold]
+
+    return {
         "status": "success",
         "count": len(filtered),
-        "spot_gold_999": await asyncio.to_thread(sgb_screener.get_live_spot_gold_rate),
+        "spot_gold_999": cached_bundle["spot_gold_999"],
+        "last_fetched_at": cached_bundle["last_fetched_at"],
+        "nse_timestamp": cached_bundle["nse_timestamp"],
+        "data_source": cached_bundle["data_source"],
         "top_discount_tranche": filtered[0] if filtered else None,
-        "tranches": filtered
+        "tranches": filtered,
     }
-    set_cached_response(cache_key, response)
-    return response
 
 
 @app.post("/api/v1/subscription/webhook")

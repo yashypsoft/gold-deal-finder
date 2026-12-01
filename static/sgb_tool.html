@@ -184,6 +184,15 @@
             <p class="subtitle">
                 Live secondary market quotes on NSE/BSE. Buy sovereign gold at a direct discount to spot rates with <strong>2.5% p.a. sovereign interest</strong> and <strong>100% tax-free capital gains</strong> on redemption.
             </p>
+            <div style="margin-top: 1rem; display: flex; justify-content: center; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                <span v-if="nseTimestamp || lastFetchedAt" style="font-size: 0.82rem; color: var(--text-secondary);">
+                    Updated: <strong style="color: #fff;">{{ nseTimestamp || lastFetchedAt }}</strong> ({{ dataSource }})
+                </span>
+                <button @click="loadSgb(true)" :disabled="loading" style="background: var(--gold); color: #0f1115; border: none; padding: 0.45rem 0.9rem; border-radius: 8px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 0.4rem;">
+                    <i class="fa-solid fa-rotate" :class="{ 'fa-spin': loading }"></i>
+                    <span>{{ loading ? 'Refreshing...' : 'Refresh Live Data' }}</span>
+                </button>
+            </div>
         </header>
 
         <div class="stats-grid">
@@ -263,7 +272,7 @@
         </div>
 
         <div style="text-align: center; margin-top: 1.5rem;">
-            <a href="http://localhost:8000" style="color: var(--gold); text-decoration: none; font-weight: 700; font-size: 0.95rem;">
+            <a href="/" style="color: var(--gold); text-decoration: none; font-weight: 700; font-size: 0.95rem;">
                 <i class="fa-solid fa-arrow-left"></i> Return to Main Gold Deal Finder Terminal
             </a>
         </div>
@@ -280,32 +289,43 @@
                 tranches: [],
                 spotGoldRate: 15837.5,
                 unlocked: false,
-                phoneInput: ''
+                phoneInput: '',
+                loading: false,
+                nseTimestamp: null,
+                lastFetchedAt: null,
+                dataSource: 'NSE India Live'
             },
             computed: {
                 visibleTranches() {
                     return this.unlocked ? this.tranches : this.tranches.slice(0, 3);
                 },
                 topDiscount() {
-                    return this.tranches.length ? this.tranches[0].discount_to_spot_pct : 7.5;
+                    return this.tranches.length ? this.tranches[0].discount_to_spot_pct : 0;
                 },
                 topYtm() {
-                    return this.tranches.length ? this.tranches[0].annualized_ytm_pct : 7.48;
+                    return this.tranches.length ? this.tranches[0].annualized_ytm_pct : 0;
                 }
             },
             mounted() {
-                this.loadSgb();
+                this.loadSgb(false);
             },
             methods: {
-                async loadSgb() {
+                async loadSgb(forceRefresh = false) {
+                    this.loading = true;
                     try {
-                        const res = await axios.get('/api/v1/sgb/screener?min_discount=-10');
+                        const refreshParam = forceRefresh === true ? '&refresh=true' : '';
+                        const res = await axios.get('/api/v1/sgb/screener?min_discount=-100' + refreshParam);
                         if (res.data && res.data.tranches) {
                             this.tranches = res.data.tranches;
                             this.spotGoldRate = res.data.spot_gold_999 || 15837.5;
+                            this.nseTimestamp = res.data.nse_timestamp || null;
+                            this.lastFetchedAt = res.data.last_fetched_at || null;
+                            this.dataSource = res.data.data_source || 'NSE India Live';
                         }
                     } catch (e) {
                         console.error('Error loading SGB screener:', e);
+                    } finally {
+                        this.loading = false;
                     }
                 },
                 unlockAll() {
