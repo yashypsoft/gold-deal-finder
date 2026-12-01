@@ -44,6 +44,11 @@
                     <span class="spot-label" style="margin-left: 0.4rem;">22K:</span>
                     <span class="spot-val">{{ formatCurrency(liveSpotPrice * 0.916) }}/g</span>
                 </div>
+                <div class="spot-price-ticker" v-if="lastFetchedAt || latestScanTimestamp" style="margin-left: 0.6rem;" title="All market & store data auto-updates every hour">
+                    <i class="fa-regular fa-clock" style="color: #fbbf24;"></i>
+                    <span class="spot-label">Fetched:</span>
+                    <span class="spot-val">{{ formatDateTime(lastFetchedAt || latestScanTimestamp) }}</span>
+                </div>
             </div>
 
             <div class="header-right">

@@ -82,7 +82,8 @@ RTGS_DISCOUNT = 600
 JEWELLERY_PREMIUM_22K = 1200
 
 # Cache settings
-CACHE_TTL = 300  # 5 minutes
+CACHE_TTL = int(os.getenv('CACHE_TTL', '3600'))  # 1 hour
+AUTO_SCRAPE_INTERVAL_SECONDS = int(os.getenv('AUTO_SCRAPE_INTERVAL_SECONDS', '3600'))  # 1 hour
 CACHE_FILE = "bullion_cache.json"
 
 # Local app runtime

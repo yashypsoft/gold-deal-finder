@@ -5,10 +5,12 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import re
+import sys
 import threading
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,11 +18,13 @@ logger = logging.getLogger(__name__)
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from config import (
+    AUTO_SCRAPE_INTERVAL_SECONDS,
     CACHE_TTL,
     HISTORICAL_SCAN_LIMIT_DEFAULT,
     MAX_HISTORICAL_SCAN_LIMIT,
@@ -50,6 +54,7 @@ for directory in (STATIC_DIR, DATA_DIR, TEMPLATES_DIR, CACHE_DIR):
     directory.mkdir(exist_ok=True)
 
 app = FastAPI(title="Gold Deal Finder", version="3.0.0")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -75,6 +80,8 @@ price_calculator = GoldPriceCalculator()
 response_cache: dict[str, tuple[Any, float]] = {}
 scan_lock = asyncio.Lock()
 last_scan_time: datetime | None = None
+last_fetched_at: Optional[str] = None
+_hourly_task: Optional[asyncio.Task] = None
 SCAN_COOLDOWN = timedelta(minutes=SCAN_COOLDOWN_MINUTES) if SCAN_COOLDOWN_MINUTES > 0 else None
 TIMESTAMP_PATTERN = re.compile(r"(\d{8}_\d{6}|\d{8}_\d{4})")
 
@@ -379,9 +386,81 @@ def ensure_sample_data_if_empty() -> None:
     create_sample_scans(5)
 
 
+def _init_last_fetched_at() -> None:
+    global last_fetched_at
+    latest_file = DATA_DIR / "latest_scan.json"
+    if latest_file.exists():
+        try:
+            with open(latest_file, "r") as lf:
+                ts = json.load(lf).get("timestamp")
+            if ts:
+                last_fetched_at = ts if ts.endswith("Z") or "+" in ts else f"{ts}Z"
+                return
+        except Exception:
+            pass
+        last_fetched_at = datetime.fromtimestamp(latest_file.stat().st_mtime, tz=timezone.utc).isoformat()
+    else:
+        last_fetched_at = datetime.now(timezone.utc).isoformat()
+
+
+def _touch_last_fetched_at() -> str:
+    global last_fetched_at
+    last_fetched_at = datetime.now(timezone.utc).isoformat()
+    return last_fetched_at
+
+
+async def _warm_all_caches() -> None:
+    """Pre-warm expensive endpoints in memory so page loads are instant."""
+    try:
+        await asyncio.gather(
+            get_spot_price(),
+            get_dealer_rates(),
+            get_sgb_screener(min_discount=-5),
+            get_scan_history(limit=30, offset=0),
+            get_scan_timeline(days=30),
+            return_exceptions=True,
+        )
+        await asyncio.gather(
+            get_summary_stats(),
+            get_specific_scan("latest_scan"),
+            get_sub_spot_radar(),
+            return_exceptions=True,
+        )
+        if not last_fetched_at:
+            _touch_last_fetched_at()
+        logger.info("All API caches pre-warmed successfully.")
+    except Exception as exc:
+        logger.warning(f"Cache warm-up warning: {exc}")
+
+
+async def _hourly_refresh_loop() -> None:
+    """Warm caches on startup, then fetch fresh market/product data every hour."""
+    await _warm_all_caches()
+    interval = max(300, AUTO_SCRAPE_INTERVAL_SECONDS)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            logger.info("Hourly auto-fetch triggered...")
+            if scan_manager.status != "running":
+                scan_manager.start_scan(sites=None)
+                while scan_manager.status == "running":
+                    await asyncio.sleep(2)
+            clear_response_cache()
+            _touch_last_fetched_at()
+            await _warm_all_caches()
+            logger.info(f"Hourly auto-fetch completed at {last_fetched_at}")
+        except Exception as exc:
+            logger.warning(f"Hourly auto-fetch error: {exc}")
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
+    global _hourly_task
     ensure_sample_data_if_empty()
+    _init_last_fetched_at()
+    is_test_env = ("unittest" in sys.modules or "pytest" in sys.modules or os.getenv("DISABLE_BACKGROUND_REFRESH") == "1")
+    if not is_test_env and _hourly_task is None:
+        _hourly_task = asyncio.create_task(_hourly_refresh_loop())
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -542,6 +621,11 @@ def _recalc_product_metrics(p: Dict[str, Any], lowest_24k: float, lowest_22k: fl
 
 @app.get("/api/v1/historical/scan/{scan_id}")
 async def get_specific_scan(scan_id: str):
+    cache_key = get_cache_key("specific_scan", scan_id=scan_id)
+    cached = get_cached_response(cache_key)
+    if cached is not None:
+        return cached
+
     file_path = resolve_scan_file(scan_id)
     if not file_path:
         raise HTTPException(
@@ -566,6 +650,9 @@ async def get_specific_scan(scan_id: str):
         except Exception as e:
             logger.warning(f"Error recalculating scan metrics: {e}")
 
+    if isinstance(scan_data, dict):
+        scan_data["last_fetched_at"] = last_fetched_at
+    set_cached_response(cache_key, scan_data)
     return scan_data
 
 
@@ -816,6 +903,7 @@ class ScanProgressManager:
                     save_results(latest_filename, scan_data)
 
                 clear_response_cache()
+                _touch_last_fetched_at()
 
                 with self._lock:
                     self.status = "completed"
@@ -1320,6 +1408,11 @@ async def clear_cache():
 
 @app.get("/api/v1/stats/summary")
 async def get_summary_stats():
+    cache_key = get_cache_key("summary_stats")
+    cached = get_cached_response(cache_key)
+    if cached is not None:
+        return cached
+
     live_products = await get_latest_products(limit=500)
     historical_stats = get_historical_stats()
 
@@ -1332,7 +1425,7 @@ async def get_summary_stats():
         source = product.get("source", "Unknown") or "Unknown"
         live_sources[source] = live_sources.get(source, 0) + 1
 
-    return {
+    result = {
         "live": {
             "total_products": live_total,
             "avg_discount": round(live_avg_discount, 2),
@@ -1340,7 +1433,10 @@ async def get_summary_stats():
             "sources": live_sources,
         },
         "historical": historical_stats,
+        "last_fetched_at": last_fetched_at,
     }
+    set_cached_response(cache_key, result)
+    return result
 
 
 @app.get("/api/v1/health")

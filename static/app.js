@@ -253,6 +253,7 @@
             selectedScanIsLatest: true,
             latestScanId: null,
             latestScanTimestamp: null,
+            lastFetchedAt: null,
 
             allProducts: [],
             scans: [],
@@ -1157,7 +1158,7 @@
                     await axios.post('/api/v1/cache/clear');
                 }
 
-                await Promise.all([
+                const tasks = [
                     this.fetchScans(),
                     this.fetchSummaryStats(),
                     this.fetchSpotPrice(),
@@ -1170,12 +1171,14 @@
                     this.calculateBuyback(),
                     this.fetchBuybackRates(),
                     this.fetchSniperStatus(),
-                ]);
+                ];
+                if (!selectedScanId || selectedScanIsLatest) {
+                    tasks.push(this.loadScanDetails('latest_scan', { isLatest: true, silent: true }));
+                }
+                await Promise.all(tasks);
 
                 if (selectedScanId && !selectedScanIsLatest && this.scans.some((scan) => scan.scan_id === selectedScanId)) {
                     await this.loadScanDetails(selectedScanId, { keepTab: true, silent: true });
-                } else {
-                    await this.loadLatestScan({ silent: true });
                 }
             },
 
@@ -1194,6 +1197,9 @@
             async fetchSummaryStats() {
                 const response = await axios.get('/api/v1/stats/summary');
                 this.summaryStats = response.data || { live: {}, historical: {} };
+                if (this.summaryStats.last_fetched_at) {
+                    this.lastFetchedAt = this.summaryStats.last_fetched_at;
+                }
             },
 
             async fetchSpotPrice() {
@@ -1238,6 +1244,9 @@
                     const scanData = response.data || {};
                     this.allProducts = safeArray(scanData.products);
                     this.selectedScanId = scanData.scan_id || scanId;
+                    if (scanData.last_fetched_at) {
+                        this.lastFetchedAt = scanData.last_fetched_at;
+                    }
                     this.selectedScanTimestamp = scanData.timestamp || null;
                     this.selectedScanIsLatest = Boolean(isLatest || this.latestScanId === this.selectedScanId);
                     if (!keepTab) {
@@ -1645,8 +1654,8 @@
             },
 
             setupAutoRefresh() {
-                window.setInterval(() => this.fetchSpotPrice().catch(() => {}), 5 * 60 * 1000);
-                window.setInterval(() => this.checkForNewScan(), 5 * 60 * 1000);
+                window.setInterval(() => this.fetchSpotPrice().catch(() => {}), 15 * 60 * 1000);
+                window.setInterval(() => this.checkForNewScan(), 15 * 60 * 1000);
             },
 
             applyTheme() {
