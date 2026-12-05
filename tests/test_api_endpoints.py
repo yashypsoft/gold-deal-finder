@@ -15,12 +15,10 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertEqual(data["status"], "healthy")
         self.assertIn("db_mode", data)
 
-    def test_subscription_plans(self):
+    def test_subscription_plans_disabled_by_default(self):
+        # Mock subscription flow is behind ENABLE_SUBSCRIPTIONS (off by default)
         res = self.client.get("/api/v1/subscription/plans")
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertEqual(data["status"], "success")
-        self.assertGreater(len(data["plans"]), 2)
+        self.assertEqual(res.status_code, 404)
 
     def test_cards_catalog(self):
         res = self.client.get("/api/v1/cards/catalog")
@@ -53,12 +51,9 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertGreater(data["count"], 0)
         self.assertIn("tranches", data)
 
-    def test_arbitrage_radar_endpoint(self):
+    def test_arbitrage_radar_disabled_by_default(self):
         res = self.client.get("/api/v1/arbitrage/sub-spot")
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertIn("spot_rates", data)
-        self.assertIn("sub_spot_deals", data)
+        self.assertEqual(res.status_code, 404)
 
     def test_scan_sites_selection_and_bhima_exclusion(self):
         from api import scan_manager

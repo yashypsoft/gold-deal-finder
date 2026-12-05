@@ -24,6 +24,22 @@
         return Number.isFinite(parsed) ? parsed : fallback;
     }
 
+    const GST_MULTIPLIER = 1.03; // GST on gold in India is 3%; board rates are quoted before GST
+    const EXPERIMENTAL_TABS = ['arbitrage', 'buyback', 'sniper'];
+
+    // Operator mode: visit /#admin to enter the ADMIN_TOKEN; /#admin-logout to clear it.
+    function getAdminToken() {
+        try { return localStorage.getItem('goldAdminToken') || ''; } catch (e) { return ''; }
+    }
+    axios.interceptors.request.use((config) => {
+        const token = getAdminToken();
+        if (token) {
+            config.headers = config.headers || {};
+            config.headers['X-Admin-Token'] = token;
+        }
+        return config;
+    });
+
     window.app = new Vue({
         el: '#app',
 
@@ -47,8 +63,13 @@
             sgbLastFetchedAt: null,
             sgbNseTimestamp: null,
             sgbDataSource: '',
-            userIsPro: localStorage.getItem('goldUserIsPro') === 'true',
-            userTier: localStorage.getItem('goldUserTier') || 'FREE',
+            // Feature flags come from /api/v1/config (subscriptions & experimental tools are off by default)
+            features: { subscriptions: false, experimental_tools: false, admin_enabled: false },
+            isAdmin: Boolean(getAdminToken()),
+            benchmarkInfo: null,
+            showMethodology: false,
+            userIsPro: false,
+            userTier: 'FREE',
             showProModal: false,
             proPlans: [],
             selectedPlan: 'pro_monthly',
@@ -430,7 +451,7 @@
                 if (this.lowestDealerRate && this.lowestDealerRate.rate_24k > 0) {
                     return this.lowestDealerRate.rate_24k;
                 }
-                return numeric(this.spotPrice?.gold?.per_gram?.['999_landed'], 13936);
+                return numeric(this.spotPrice?.gold?.per_gram?.['999_landed'], 0);
             },
 
             liveSilverPrice() {
@@ -524,9 +545,9 @@
                 const lowest = this.lowestDealerRate;
                 const spot24 = (lowest && lowest.rate_24k > 0)
                     ? lowest.rate_24k
-                    : (this.liveSpotPrice > 0 ? this.liveSpotPrice : 13936);
-                const spot22 = (lowest && numeric(lowest.data?.rate_22k_per_g) > 0)
-                    ? numeric(lowest.data.rate_22k_per_g)
+                    : (this.liveSpotPrice > 0 ? this.liveSpotPrice : 0);
+                const spot22 = (lowest && numeric(lowest.data?.rate_22k_ex_gst) > 0)
+                    ? numeric(lowest.data.rate_22k_ex_gst)
                     : Math.round(spot24 * (22 / 24));
                 return {
                     '24': spot24,
@@ -685,9 +706,10 @@
                     const title = (p.title || '').toLowerCase();
                     const isOutOfStock = p.in_stock === false || p.stock_status === 'OUT_OF_STOCK' || p.is_available === false || title.includes('out of stock') || title.includes('sold out');
                     // Real gold listing criteria: valid stock, >0.3g weight, realistic gold price per gram (>= ₹3000/g) and sane discount (<40%)
-                    return !isOutOfStock && ppg >= 3000 && wt >= 0.3 && disc < 40;
+                    return !isOutOfStock && ppg >= 3000 && wt >= 0.3 && disc < 40 && disc > -60;
                 });
                 if (!valid.length) return null;
+                // Highest discount_percent == lowest premium over today's rate
                 return [...valid].sort((a, b) => this.getProductDiscountPercent(b) - this.getProductDiscountPercent(a))[0];
             },
 
@@ -812,32 +834,43 @@
                 keys.forEach((key) => {
                     const data = this.dealerRates[key];
                     if (data && cardConfigs[key]) {
+                        const live = data.ok === true && !data.outlier;
                         list.push({
                             key,
                             ...cardConfigs[key],
                             data,
+                            live,
                             sub_text: data.location ? `${data.location} Official Rate` : (data.tagline || 'Official Online Rate'),
-                            rate_24k: numeric(data.rate_24k_per_g)
+                            // Rank on the pre-GST rate so GST-inclusive quotes (MMTC-PAMP) compare fairly
+                            rate_24k: live ? numeric(data.rate_24k_ex_gst || data.rate_24k_per_g) : Infinity
                         });
                     }
                 });
 
-                // Sort LOW TO HIGH by 24K per gram rate
+                // Sort LOW TO HIGH by 24K per gram rate; unavailable dealers go last
                 list.sort((a, b) => a.rate_24k - b.rate_24k);
 
-                // Assign Rank (#1 Lowest Rate, #2, etc.)
+                // Assign Rank (#1 Lowest Rate, #2, etc.) to live dealers only
                 list.forEach((item, index) => {
-                    item.rank = index + 1;
+                    item.rank = item.live ? index + 1 : null;
                 });
 
                 return list;
             },
 
             lowestDealerRate() {
-                if (this.sortedDealerRates && this.sortedDealerRates.length) {
-                    return this.sortedDealerRates[0];
-                }
-                return null;
+                const live = (this.sortedDealerRates || []).filter((item) => item.live);
+                return live.length ? live[0] : null;
+            },
+
+            benchmarkIsStale() {
+                return Boolean(this.benchmarkInfo && (this.benchmarkInfo.stale || !this.benchmarkInfo.available));
+            },
+
+            benchmarkAgeText() {
+                const info = this.benchmarkInfo;
+                if (!info || !info.fetched_at) return '';
+                return this.formatRelativeTime(info.fetched_at);
             },
 
             scanTrendSeries() {
@@ -911,7 +944,6 @@
             this.initKeyboardShortcuts();
             this.boot();
             this.setupAutoRefresh();
-            this.checkInitialScanStatus();
             this.countdownInterval = setInterval(() => {
                 this.countdownNow = Date.now();
             }, 1000);
@@ -947,11 +979,10 @@
                 msg += `⚖️ *Gold-to-Silver Ratio:* ${gsr}:1 (${this.gsrInsight.badge})\n`;
 
                 if (best) {
-                    const savings = Math.max(0, this.getProductSavingsRupees(best));
-                    msg += `\n🔥 *Top Deal Today:*\n`;
+                    msg += `\n🏷️ *Lowest premium right now:*\n`;
                     msg += `• ${best.title}\n`;
                     msg += `• Vendor: ${best.source} | Purity: ${best.purity} | ${best.weight_grams}g\n`;
-                    msg += `• Price: ${this.formatCurrency(best.selling_price)} (Save ${this.formatCurrency(savings)} / ${this.formatPercent(this.getProductDiscountPercent(best))})\n`;
+                    msg += `• Price: ${this.formatCurrency(best.selling_price)} (${this.formatPremium(best)}, incl. GST)\n`;
                     msg += `• Link: ${best.url}\n`;
                 }
 
@@ -959,7 +990,7 @@
                     msg += `\n✨ *Next Shubh Muhurat:* ${this.nextMuhurat.name} (${this.nextMuhurat.displayDate})\n`;
                 }
 
-                msg += `\nCheck live market deals on Gold Deal Finder.`;
+                msg += `\nRates are jeweller board rates before GST. Compare live prices: ${window.location.origin}`;
                 return msg;
             },
 
@@ -974,21 +1005,16 @@
 
             getProductShareText(product) {
                 if (!product) return this.getWhatsAppShareText();
-                const savings = Math.max(0, this.getProductSavingsRupees(product));
                 const ppg = this.formatCurrency(numeric(product.price_per_gram));
                 const price = this.formatCurrency(numeric(product.selling_price));
                 const exp = this.formatCurrency(this.getProductExpectedPrice(product));
-                const disc = this.formatPercent(this.getProductDiscountPercent(product));
 
-                let msg = `🪙 *GOLD DEAL ALERT — ${product.source}*\n\n`;
-                msg += `✨ *${product.title}*\n`;
-                msg += `• Purity: ${product.purity || '24K'} | Weight: ${product.weight_grams}g\n`;
-                msg += `• Deal Price: *${price}* (Effective ${ppg}/g)\n`;
-                msg += `• Benchmark Value: ${exp}\n`;
-                if (savings > 0) {
-                    msg += `• 🔥 *You Save: ${this.formatCurrency(savings)} (${disc})*\n`;
-                }
-                msg += `\n🛒 *Buy Now:* ${product.url}\n`;
+                let msg = `🪙 *${product.source}: ${product.title}*\n\n`;
+                msg += `• Purity: ${product.purity || '-'} | Weight: ${product.weight_grams}g\n`;
+                msg += `• Price: *${price}* (${ppg}/g)\n`;
+                msg += `• Metal value at today's rate incl. GST: ${exp}\n`;
+                msg += `• ${this.formatPremium(product)}\n`;
+                msg += `\n🛒 ${product.url}\n`;
                 msg += `\nLive rates: 24K @ ${this.formatCurrency(this.liveSpotPrice)}/g | GSR @ ${this.gsrRatio}:1`;
                 return msg;
             },
@@ -1016,6 +1042,10 @@
             },
 
             switchTab(tab) {
+                if ((EXPERIMENTAL_TABS.includes(tab) && !this.features.experimental_tools)
+                    || (tab === 'vip-plans' && !this.features.subscriptions)) {
+                    tab = 'products';
+                }
                 this.activeTab = tab;
                 this.mobileMenuOpen = false;
                 this.showFilterDrawer = false;
@@ -1023,11 +1053,11 @@
                 if (tab === 'insights') {
                     this.$nextTick(() => this.renderCharts());
                 }
-                if (tab === 'buyback') {
+                if (tab === 'buyback' && this.features.experimental_tools) {
                     this.calculateBuyback();
                     this.fetchBuybackRates();
                 }
-                if (tab === 'sniper') {
+                if (tab === 'sniper' && this.features.experimental_tools) {
                     this.fetchSniperStatus();
                 }
             },
@@ -1037,19 +1067,27 @@
             },
 
             getPurityKaratNumber(purityStr) {
-                const clean = String(purityStr || '').toUpperCase();
-                if (clean.includes('24') || clean.includes('999')) return '24';
-                if (clean.includes('22') || clean.includes('916')) return '22';
-                if (clean.includes('18') || clean.includes('750')) return '18';
-                if (clean.includes('14') || clean.includes('585')) return '14';
-                if (clean.includes('9') || clean.includes('375')) return '9';
-                return '22';
+                const clean = String(purityStr || '').toUpperCase().replace(/\s+/g, '');
+                const map = {
+                    '24K': '24', '24KT': '24', '24': '24', '999': '24', '9999': '24',
+                    '995': '995',
+                    '22K': '22', '22KT': '22', '22': '22', '916': '22',
+                    '18K': '18', '18KT': '18', '18': '18', '750': '18',
+                    '14K': '14', '14KT': '14', '14': '14', '585': '14',
+                    '9K': '9', '9KT': '9', '9': '9', '375': '9',
+                };
+                return map[clean] || '22';
+            },
+
+            getKaratRate(karat) {
+                if (karat === '995') return Math.round((this.karatRates['24'] || 0) * 0.995 / 0.999);
+                return this.karatRates[karat] || this.karatRates['22'];
             },
 
             getMeltBreakdown(product) {
                 const weight = numeric(product.weight_grams);
                 const karat = this.getPurityKaratNumber(product.purity);
-                const rate = this.karatRates[karat] || this.karatRates['22'];
+                const rate = this.getKaratRate(karat);
                 const meltValue = Math.round(weight * rate);
                 const rawWithGst = Math.round(meltValue * 1.03);
                 const sellingPrice = numeric(product.selling_price);
@@ -1067,7 +1105,7 @@
 
             openProductInCalculator(product) {
                 if (!product) return;
-                const karat = this.getPurityKaratNumber(product.purity);
+                const karat = this.getPurityKaratNumber(product.purity) === '995' ? '24' : this.getPurityKaratNumber(product.purity);
                 this.calcBill.weight = numeric(product.weight_grams, 10);
                 this.calcBill.unit = 'gram';
                 this.calcBill.karat = karat;
@@ -1085,18 +1123,21 @@
 
             getProductBenchmarkRate(product) {
                 if (!product) return this.liveSpotPrice;
-                const karat = this.getPurityKaratNumber(product.purity);
-                return this.karatRates[karat] || this.karatRates['22'] || this.liveSpotPrice;
+                return this.getKaratRate(this.getPurityKaratNumber(product.purity)) || this.liveSpotPrice;
             },
 
+            // Metal value at today's benchmark INCLUDING 3% GST (what a 0%-premium listing costs).
+            // Prefer the server's value, which uses the same formula.
             getProductExpectedPrice(product) {
                 if (!product) return 0;
+                const serverValue = numeric(product.expected_price);
+                if (serverValue > 0) return Math.round(serverValue);
                 const wt = numeric(product.weight_grams);
                 const rate = this.getProductBenchmarkRate(product);
                 if (wt > 0 && rate > 0) {
-                    return Math.round(wt * rate);
+                    return Math.round(wt * rate * GST_MULTIPLIER);
                 }
-                return numeric(product.expected_price);
+                return 0;
             },
 
             getProductSavingsRupees(product) {
@@ -1117,9 +1158,40 @@
             getProductSavingsFormatted(product) {
                 const diff = this.getProductSavingsRupees(product);
                 if (diff >= 0) {
-                    return `₹${Math.round(diff).toLocaleString('en-IN')} cheaper`;
+                    return `₹${Math.round(diff).toLocaleString('en-IN')} below today's rate`;
                 }
-                return `₹${Math.abs(Math.round(diff)).toLocaleString('en-IN')} premium`;
+                return `₹${Math.abs(Math.round(diff)).toLocaleString('en-IN')} over today's rate`;
+            },
+
+            // Premium over today's benchmark incl. GST (positive = costs more than metal value)
+            getProductPremiumPercent(product) {
+                return Math.round(-this.getProductDiscountPercent(product) * 100) / 100;
+            },
+
+            formatPremium(product) {
+                const premium = this.getProductPremiumPercent(product);
+                if (premium <= 0) {
+                    return `${Math.abs(premium).toFixed(1)}% below rate`;
+                }
+                return `+${premium.toFixed(1)}% over rate`;
+            },
+
+            premiumColor(product) {
+                const premium = this.getProductPremiumPercent(product);
+                if (premium <= 0) return 'var(--success)';
+                if (premium <= 5) return 'var(--text-primary)';
+                return 'var(--text-secondary)';
+            },
+
+            formatRelativeTime(iso) {
+                const t = new Date(iso).getTime();
+                if (!Number.isFinite(t)) return '';
+                const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+                if (mins < 1) return 'just now';
+                if (mins < 60) return `${mins} min ago`;
+                const hours = Math.round(mins / 60);
+                if (hours < 48) return `${hours} h ago`;
+                return `${Math.round(hours / 24)} days ago`;
             },
 
             getSavingsRupees(product) {
@@ -1130,10 +1202,9 @@
                 return this.getProductSavingsFormatted(product);
             },
 
+            // Only listings at or below today's rate (incl. GST) are flagged
             isTopTierDeal(product) {
-                const diff = this.getProductSavingsRupees(product);
-                const discount = this.getProductDiscountPercent(product);
-                return diff >= 500 || discount >= 3;
+                return this.getProductDiscountPercent(product) >= 0;
             },
 
             runScanCommand() {
@@ -1141,9 +1212,47 @@
                 this.startNewScan();
             },
 
+            async loadPublicConfig() {
+                try {
+                    const response = await axios.get('/api/v1/config');
+                    this.features = Object.assign({}, this.features, (response.data && response.data.features) || {});
+                } catch (e) {
+                    // keep safe defaults (everything optional disabled)
+                }
+            },
+
+            async initAdminMode() {
+                const hash = (window.location.hash || '').toLowerCase();
+                if (hash === '#admin-logout') {
+                    localStorage.removeItem('goldAdminToken');
+                    this.isAdmin = false;
+                    history.replaceState(null, '', window.location.pathname);
+                    return;
+                }
+                if (hash === '#admin' && !getAdminToken()) {
+                    const token = window.prompt('Admin token');
+                    if (token) localStorage.setItem('goldAdminToken', token.trim());
+                    history.replaceState(null, '', window.location.pathname);
+                }
+                if (!getAdminToken()) {
+                    this.isAdmin = false;
+                    return;
+                }
+                try {
+                    await axios.get('/api/v1/admin/verify');
+                    this.isAdmin = true;
+                } catch (e) {
+                    localStorage.removeItem('goldAdminToken');
+                    this.isAdmin = false;
+                    this.showNotification('error', 'Admin token rejected.');
+                }
+            },
+
             async boot() {
                 this.loading = true;
                 this.bootError = '';
+                await Promise.all([this.loadPublicConfig(), this.initAdminMode()]);
+                if (this.isAdmin) this.checkInitialScanStatus();
                 try {
                     await this.refreshDashboardData({ preserveSelection: false });
                 } catch (error) {
@@ -1157,8 +1266,8 @@
                 const selectedScanId = preserveSelection ? this.selectedScanId : null;
                 const selectedScanIsLatest = preserveSelection ? this.selectedScanIsLatest : true;
 
-                if (clearCache) {
-                    await axios.post('/api/v1/cache/clear');
+                if (clearCache && this.isAdmin) {
+                    await axios.post('/api/v1/cache/clear').catch(() => {});
                 }
 
                 const tasks = [
@@ -1167,14 +1276,15 @@
                     this.fetchSpotPrice(),
                     this.fetchDealerRates(),
                     this.fetchTimeline(),
-                    this.fetchSaaSSubscriptions(),
-                    this.fetchArbitrageRadar(),
                     this.fetchSGBScreener(),
                     this.fetchCardCatalog(),
-                    this.calculateBuyback(),
-                    this.fetchBuybackRates(),
-                    this.fetchSniperStatus(),
                 ];
+                if (this.features.subscriptions) {
+                    tasks.push(this.fetchSaaSSubscriptions());
+                }
+                if (this.features.experimental_tools) {
+                    tasks.push(this.fetchArbitrageRadar(), this.calculateBuyback(), this.fetchBuybackRates(), this.fetchSniperStatus());
+                }
                 if (!selectedScanId || selectedScanIsLatest) {
                     tasks.push(this.loadScanDetails('latest_scan', { isLatest: true, silent: true }));
                 }
@@ -1246,6 +1356,7 @@
                     const response = await axios.get(`/api/v1/historical/scan/${scanId}`);
                     const scanData = response.data || {};
                     this.allProducts = safeArray(scanData.products);
+                    this.benchmarkInfo = scanData.benchmark || this.benchmarkInfo;
                     this.selectedScanId = scanData.scan_id || scanId;
                     if (scanData.last_fetched_at) {
                         this.lastFetchedAt = scanData.last_fetched_at;
@@ -1499,7 +1610,7 @@
                 if (this.exportFormat === 'json') {
                     this.downloadBlob(JSON.stringify(rows, null, 2), `${fileBase}.json`, 'application/json');
                 } else {
-                    const headers = ['Source', 'Brand', 'Title', 'Purity', 'Weight (g)', 'Price', 'Expected', 'Savings (INR)', 'Discount %', 'Price/g', 'URL'];
+                    const headers = ['Source', 'Brand', 'Title', 'Purity', 'Weight (g)', 'Price', 'Metal value incl GST', 'Difference (INR)', 'Premium %', 'Price/g', 'URL'];
                     const csvRows = rows.map((product) => [
                         product.source,
                         product.brand,
@@ -1509,7 +1620,7 @@
                         numeric(product.selling_price),
                         this.getProductExpectedPrice(product),
                         this.getProductSavingsRupees(product),
-                        this.getProductDiscountPercent(product),
+                        this.getProductPremiumPercent(product),
                         numeric(product.price_per_gram),
                         product.url,
                     ]);
@@ -1774,7 +1885,7 @@
                                 tension: 0.35,
                             },
                             {
-                                label: 'Good Deals',
+                                label: 'At/Below Rate',
                                 data: this.scanTrendSeries.map((scan) => numeric(scan.good_deals)),
                                 borderColor: '#15803d',
                                 backgroundColor: 'rgba(21, 128, 61, 0.1)',
@@ -1909,22 +2020,21 @@
                 } else {
                     this.userSelectedCards.push(cardId);
                 }
+                // Card choices stay in this browser only (there are no user accounts yet)
                 localStorage.setItem('goldUserCards', JSON.stringify(this.userSelectedCards));
-                axios.post('/api/v1/user/cards', {
-                    user_id: 'user_default',
-                    card_ids: this.userSelectedCards
-                }).catch(() => {});
                 if (this.cardOptimizerResult) {
                     this.runCardOptimization();
                 }
             },
 
             openProModal(planId = 'pro_monthly') {
+                if (!this.features.subscriptions) return;
                 this.selectedPlan = planId;
                 this.showProModal = true;
             },
 
             async upgradePlan(planId) {
+                if (!this.features.subscriptions) return;
                 try {
                     const res = await axios.post('/api/v1/subscription/upgrade', {
                         user_id: 'user_default',

@@ -37,3 +37,9 @@ Thumbs.db
 tmp/
 temp/
 push.sh
+
+# Local databases and scan review files (never commit user data)
+data/*.db
+data/quarantine_latest.json
+cookies.txt
+*.log.*

@@ -4,14 +4,104 @@ import requests
 import os
 import fcntl
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple, Any, Union
-from config import GST_RATE, PURITY_MAPPING
+from config import GST_RATE, PURITY_MAPPING, BENCHMARK_STALE_AFTER_SECONDS
 import logging
 import threading
 from functools import lru_cache
 
 logger = logging.getLogger(__name__)
+
+
+class BenchmarkUnavailableError(RuntimeError):
+    """Raised when no live or previously cached benchmark gold rate exists."""
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_iso_utc(value: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp; naive values are treated as UTC (legacy cache files used utcnow())."""
+    if not value:
+        return None
+    try:
+        text = str(value).replace('Z', '+00:00')
+        parsed = datetime.fromisoformat(text)
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def normalize_purity(purity: Any) -> Optional[str]:
+    """Map a purity label to one canonical value using exact tokens, never substrings.
+
+    Fixes DATA-3: '995' previously matched the substring '9' and was priced as 9 karat.
+    """
+    if purity is None:
+        return None
+    text = str(purity).strip().upper().replace(' ', '')
+    if not text:
+        return None
+    aliases = {
+        '24K': '24K', '24KT': '24K', '24': '24K', '999': '24K', '9999': '24K', '999.9': '24K',
+        '995': '995', '23.88K': '995',
+        '22K': '22K', '22KT': '22K', '22': '22K', '916': '22K',
+        '18K': '18K', '18KT': '18K', '18': '18K', '750': '18K',
+        '14K': '14K', '14KT': '14K', '14': '14K', '585': '14K',
+        '9K': '9K', '9KT': '9K', '9': '9K', '375': '9K',
+    }
+    return aliases.get(text)
+
+
+def benchmark_rate_for_purity(purity: Any, rate_24k: float, rate_22k: Optional[float] = None) -> float:
+    """Benchmark rate per gram (before GST) for a purity, given the 24K and 22K board rates."""
+    canonical = normalize_purity(purity) or '22K'
+    r24 = float(rate_24k or 0)
+    r22 = float(rate_22k or 0) or round(r24 * 0.9167 / 0.999, 2)
+    if canonical == '24K':
+        return r24
+    if canonical == '995':
+        return round(r24 * 0.995 / 0.999, 2)
+    if canonical == '22K':
+        return r22
+    if canonical == '18K':
+        return round(r24 * 0.75, 2)
+    if canonical == '14K':
+        return round(r24 * 0.585, 2)
+    if canonical == '9K':
+        return round(r24 * 0.375, 2)
+    return r22
+
+
+def expected_price_with_gst(weight_grams: float, purity: Any, rate_24k: float, rate_22k: Optional[float] = None) -> float:
+    """Metal value of the item at today's benchmark, including GST (what a 0%-premium listing would cost)."""
+    rate = benchmark_rate_for_purity(purity, rate_24k, rate_22k)
+    return round(float(weight_grams or 0) * rate * (1 + GST_RATE / 100.0), 2)
+
+
+def benchmark_status(gold_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Freshness metadata for a benchmark payload: when it was fetched, its age, and whether it is stale."""
+    if not gold_data:
+        return {'available': False, 'stale': True, 'fetched_at': None, 'age_seconds': None, 'source': None}
+    fetched = parse_iso_utc(gold_data.get('fetched_at') or gold_data.get('timestamp'))
+    age = (utc_now() - fetched).total_seconds() if fetched else None
+    stale = bool(gold_data.get('stale')) or age is None or age > BENCHMARK_STALE_AFTER_SECONDS
+    return {
+        'available': True,
+        'stale': stale,
+        'fetched_at': fetched.isoformat() if fetched else None,
+        'age_seconds': round(age) if age is not None else None,
+        'source': gold_data.get('source'),
+        'lowest_dealer': gold_data.get('lowest_dealer'),
+        'sources_ok': gold_data.get('sources_ok'),
+        'rate_24k': (gold_data.get('gold') or {}).get('per_gram', {}).get('999_landed'),
+        'rate_22k': (gold_data.get('gold') or {}).get('per_gram', {}).get('22k_landed'),
+        'gst_percent': GST_RATE,
+    }
 
 class GoldPriceCalculator:
     _instance = None
@@ -79,7 +169,7 @@ class GoldPriceCalculator:
                 silver_kg = float(gr.get('silverPerKg', 200000))
                 silver_gram = silver_kg / 1000.0
                 return {
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": utc_now().isoformat(),
                     "source": "live_api_goodreturns",
                     "spot_price_per_gram": round(gold_24k, 2),
                     "gold": {
@@ -114,7 +204,7 @@ class GoldPriceCalculator:
             
             # Create output structure matching our expected format
             output = {
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": utc_now().isoformat(),
                 "source": "live_api",
                 "spot_price_per_gram": round(gold_per_gram, 2),
                 "gold": {
@@ -126,7 +216,7 @@ class GoldPriceCalculator:
                     "retail_22k_with_gst_10g": round(float(gold_by_karat['22K']) * (1 + GST_RATE/100), 2),
                     "per_gram": {
                         "999_spot": round(float(spot['gldInr']) / 10, 2),
-                        "999_landed": round(float(gold_products['withGst999']) / 10, 2),
+                        "999_landed": round(float(gold_products['retail999']) / 10, 2),
                         "22k_spot": round(float(gold_by_karat['22K']) / 10, 2),
                         "22k_landed": round(float(gold_by_karat['22K']) / 10, 2),
                     }
@@ -153,27 +243,39 @@ class GoldPriceCalculator:
             if not dealer_rates:
                 return None
 
+            # Only dealers whose live fetch succeeded count (DATA-4). Use pre-GST rates.
             valid_dealers = [
                 (k, d) for k, d in dealer_rates.items()
-                if isinstance(d, dict) and float(d.get("rate_24k_per_g", 0)) > 1000
+                if k != "_summary" and isinstance(d, dict) and d.get("ok")
+                and float(d.get("rate_24k_ex_gst") or 0) > 1000
             ]
             if not valid_dealers:
                 return None
 
-            lowest_k, lowest_d = min(valid_dealers, key=lambda x: float(x[1]["rate_24k_per_g"]))
-            lowest_24k = float(lowest_d["rate_24k_per_g"])
+            lowest_k, lowest_d = min(valid_dealers, key=lambda x: float(x[1]["rate_24k_ex_gst"]))
+            lowest_24k = float(lowest_d["rate_24k_ex_gst"])
 
             valid_22k = [
-                float(d["rate_22k_per_g"]) for _, d in valid_dealers
-                if float(d.get("rate_22k_per_g", 0)) > 1000
+                float(d["rate_22k_ex_gst"]) for _, d in valid_dealers
+                if float(d.get("rate_22k_ex_gst") or 0) > 1000
             ]
             lowest_22k = min(valid_22k) if valid_22k else round(lowest_24k * (22.0 / 24.0), 2)
             lowest_brand = lowest_d.get("brand", lowest_k)
-            logger.info(f"Using lowest rate from 7 dealers: {lowest_brand} @ ₹{lowest_24k}/g")
+            summary = dealer_rates.get("_summary") or {}
+            if summary.get("lowest_rate_24k"):
+                lowest_24k = float(summary["lowest_rate_24k"])
+                lowest_22k = float(summary.get("lowest_rate_22k") or lowest_22k)
+                lowest_brand = summary.get("lowest_brand", lowest_brand)
+                lowest_k = summary.get("lowest_key", lowest_k)
+            logger.info(f"Using lowest rate from {len(valid_dealers)} dealers: {lowest_brand} @ ₹{lowest_24k}/g")
 
+            now_iso = utc_now().isoformat()
             return {
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": now_iso,
+                "fetched_at": now_iso,
+                "stale": False,
                 "source": "dealer_lowest_rate",
+                "sources_ok": len(valid_dealers),
                 "lowest_dealer": lowest_brand,
                 "lowest_dealer_key": lowest_k,
                 "spot_price_per_gram": round(lowest_24k, 2),
@@ -234,7 +336,7 @@ class GoldPriceCalculator:
             retail_22k_gst = retail_22k * (1 + GST_RATE/100)
             
             return {
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": utc_now().isoformat(),
                 "source": "live_api",
                 "spot_price_per_gram": round(gold_per_gram, 2),
                 "gold": {
@@ -297,11 +399,12 @@ class GoldPriceCalculator:
     
     def _is_cache_valid(self, cached_data: Dict) -> bool:
         """Check if cached data is still valid"""
-        try:
-            cache_timestamp = datetime.fromisoformat(cached_data.get('timestamp', '2000-01-01'))
-            return datetime.now() - cache_timestamp < timedelta(seconds=self.CACHE_TTL)
-        except (ValueError, TypeError):
+        if cached_data.get('stale') or cached_data.get('source') in ('hardcoded_fallback', 'cached_fallback'):
             return False
+        fetched = parse_iso_utc(cached_data.get('fetched_at') or cached_data.get('timestamp'))
+        if not fetched:
+            return False
+        return utc_now() - fetched < timedelta(seconds=self.CACHE_TTL)
     
     def _fetch_from_api(self, endpoint_config: Dict) -> Optional[Dict]:
         """Fetch gold price from a specific API endpoint and return complete data"""
@@ -390,67 +493,27 @@ class GoldPriceCalculator:
                         self._last_api_call = time.time()
                         break
             
-            # If all APIs fail, use fallback calculation
-            if output is None:
-                output = self._calculate_fallback_prices()
-            
-            # Save to memory and disk cache
-            self._memory_cache = output
-            self._memory_cache_time = time.time()
-            self._write_cache_safe(output)
-            
-            return output
-    
-    def _calculate_fallback_prices(self) -> Dict:
-        """Calculate fallback prices when APIs fail"""
-        logger.warning("Using fallback gold prices")
-        
-        # Try to get last cached price
-        cached_data = self._read_cache_safe()
-        if cached_data:
-            # Mark as fallback
-            cached_data['source'] = 'cached_fallback'
-            cached_data['timestamp'] = datetime.utcnow().isoformat()
-            return cached_data
-        
-        # Hardcoded fallback prices (based on recent averages)
-        gold_per_gram = 7010.4176  # Conservative estimate
-        
-        # Calculate based on fallback
-        spot_10g = gold_per_gram * 10
-        landed_10g = spot_10g * self.LANDED_MULTIPLIER
-        
-        retail_999 = landed_10g + self.RETAIL_SPREAD
-        rtgs_999 = landed_10g - self.RTGS_DISCOUNT
-        gst_999 = rtgs_999 * (1 + GST_RATE/100)
-        
-        base_22k = landed_10g * 0.9167
-        retail_22k = base_22k + self.JEWELLERY_PREMIUM_22K
-        retail_22k_gst = retail_22k * (1 + GST_RATE/100)
-        
-        return {
-            "timestamp": datetime.utcnow().isoformat(),
-            "source": "hardcoded_fallback",
-            "spot_price_per_gram": gold_per_gram,
-            "gold": {
-                "spot_10g": round(spot_10g, 2),
-                "retail_999_10g": round(retail_999, 2),
-                "rtgs_999_10g": round(rtgs_999, 2),
-                "999_with_gst_10g": round(gst_999, 2),
-                "retail_22k_10g": round(retail_22k, 2),
-                "retail_22k_with_gst_10g": round(retail_22k_gst, 2),
-                "per_gram": {
-                    "999_spot": gold_per_gram,
-                    "999_landed": round(gold_per_gram * self.LANDED_MULTIPLIER, 2),
-                    "22k_spot": round(gold_per_gram * 0.9167, 2),
-                    "22k_landed": round((gold_per_gram * 0.9167) * self.LANDED_MULTIPLIER, 2),
-                }
-            },
-            "silver": {
-                "per_gram": round(gold_per_gram / 80, 2),
-                "per_kg": round(gold_per_gram / 80 * 1000, 2)
-            }
-        }
+            if output is not None:
+                output.setdefault('fetched_at', output.get('timestamp') or utc_now().isoformat())
+                output['stale'] = False
+                self._memory_cache = output
+                self._memory_cache_time = time.time()
+                self._write_cache_safe(output)
+                return output
+
+            # Every live source failed: serve the last real value, clearly marked stale,
+            # with its ORIGINAL fetch time. Never invent a price (DATA-5).
+            last_known = self._read_cache_safe()
+            if last_known and last_known.get('source') != 'hardcoded_fallback':
+                last_known['stale'] = True
+                last_known.setdefault('fetched_at', last_known.get('timestamp'))
+                logger.warning(f"All benchmark sources failed; serving last known rate from {last_known.get('fetched_at')}")
+                # Retry live sources after a short pause instead of on every call
+                self._memory_cache = last_known
+                self._memory_cache_time = time.time() - self.CACHE_TTL + 60
+                return last_known
+
+            raise BenchmarkUnavailableError("No live or previously fetched gold benchmark rate is available")
     
     def calculate_expected_price(self, weight: float, purity: str, 
                                 product_type: Any = 'jewellery',
@@ -474,26 +537,13 @@ class GoldPriceCalculator:
         # Get current gold prices
         gold_data = self.get_live_gold_price()
         
-        # Get purity factor
-        purity_factor = PURITY_MAPPING.get(purity, 0.9167)
-        
-        # Get the appropriate base price based on purity and product type
-        if purity == '24K':
-            base_price_per_gram = gold_data['gold']['per_gram']['999_landed']
-        else:
-            # For other purities, use the karat price from API if available, otherwise calculate
-            if 'raw_api_response' in gold_data and 'goldByKarat' in gold_data['raw_api_response']:
-                # Use the exact karat price from API
-                karat_price_10g = float(gold_data['raw_api_response']['goldByKarat'].get(purity, 0))
-                if karat_price_10g > 0:
-                    base_price_per_gram = karat_price_10g / 10
-                else:
-                    # Fallback to calculation
-                    base_price_per_gram = gold_data['gold']['per_gram']['999_landed'] * purity_factor
-            else:
-                # Calculate from 24K price
-                base_price_per_gram = gold_data['gold']['per_gram']['999_landed'] * purity_factor
-        
+        canonical_purity = normalize_purity(purity) or '22K'
+        purity_factor = PURITY_MAPPING.get(canonical_purity, 0.9167)
+        per_gram = gold_data['gold']['per_gram']
+        base_price_per_gram = benchmark_rate_for_purity(
+            canonical_purity, per_gram['999_landed'], per_gram.get('22k_landed')
+        )
+
         # Calculate pure gold value
         gold_value = base_price_per_gram * weight
         
@@ -557,7 +607,7 @@ class GoldPriceCalculator:
         source = gold_data.get('source', 'live_api')
         
         # Source emoji
-        source_emoji = "🟢" if source == 'live_api' else "🟡" if source == 'cached_fallback' else "🔴"
+        source_emoji = "🟡" if gold_data.get('stale') else "🟢"
         
         summary = f"""
 {source_emoji} <b>Current Gold Prices</b> {source_emoji}
@@ -574,7 +624,7 @@ class GoldPriceCalculator:
 └ Per gram: ₹{gold['per_gram']['22k_landed']:,.0f}
 
 <i>Source: {source.replace('_', ' ').title()}
-Last updated: {datetime.fromisoformat(gold_data['timestamp']).strftime('%d %b %Y, %I:%M %p')}</i>
+Last updated: {(parse_iso_utc(gold_data.get('fetched_at') or gold_data['timestamp']) or utc_now()).strftime('%d %b %Y, %I:%M %p UTC')}</i>
 """
         return summary
     
@@ -611,12 +661,10 @@ Last updated: {datetime.fromisoformat(gold_data['timestamp']).strftime('%d %b %Y
     def get_cache_age(self) -> Optional[float]:
         """Get age of cache in seconds"""
         cached_data = self._read_cache_safe()
-        if cached_data and 'timestamp' in cached_data:
-            try:
-                cache_time = datetime.fromisoformat(cached_data['timestamp'])
-                return (datetime.now() - cache_time).total_seconds()
-            except (ValueError, TypeError):
-                return None
+        if cached_data:
+            fetched = parse_iso_utc(cached_data.get('fetched_at') or cached_data.get('timestamp'))
+            if fetched:
+                return (utc_now() - fetched).total_seconds()
         return None
 
 

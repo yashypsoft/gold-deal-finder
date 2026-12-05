@@ -8,8 +8,11 @@ import re
 import random
 import urllib.parse
 from typing import Dict, List, Optional, Tuple, Any
-from config import AJIO_API_URL, MYNTRA_PROXY, SEARCH_PARAMS, REQUEST_DELAY
-from price_calculator import GoldPriceCalculator
+from config import (
+    AJIO_API_URL, MYNTRA_PROXY, SEARCH_PARAMS, REQUEST_DELAY, GST_RATE,
+    PLAUSIBLE_PRICE_RATIO_MIN, PLAUSIBLE_PRICE_RATIO_MAX, MAX_PRODUCT_WEIGHT_G,
+)
+from price_calculator import GoldPriceCalculator, expected_price_with_gst, normalize_purity
 import math
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -55,9 +58,88 @@ def is_plausible_gold_price(selling_price: float, expected_price: float) -> bool
     """Reject fake/imitation listings priced below 50% of expected gold melt value."""
     return selling_price >= 1000 and expected_price > 0 and (selling_price / expected_price) >= 0.50
 
+
+_TRACKING_PARAMS = re.compile(r'^(utm_|ref|fbclid|gclid|affid|affExtParam|tag$)', re.IGNORECASE)
+
+
+def clean_url(url: str) -> str:
+    """Remove whitespace/control characters (DATA-2: Bhima slugs contained \r\n) and tracking params."""
+    if not url:
+        return ''
+    url = re.sub(r'\s+', '', str(url))
+    try:
+        parts = urllib.parse.urlsplit(url)
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                 if not _TRACKING_PARAMS.match(k)]
+        return urllib.parse.urlunsplit((
+            parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip('/') or '/',
+            urllib.parse.urlencode(query), '',
+        ))
+    except ValueError:
+        return url
+
+
+def validate_and_clean_products(products: List[Dict], rate_24k: float, rate_22k: float) -> Tuple[List[Dict], List[Dict]]:
+    """Single plausibility gate applied to every source (DATA-1/2/3).
+
+    Re-prices each listing against the benchmark (pre-GST board rate + GST) and quarantines
+    listings whose price is implausible for their parsed weight and purity: these are almost
+    always parse errors (e.g. a 0.5 g coin read as 500 g). Duplicates by URL keep the lowest price.
+    Returns (valid, rejected); rejected rows carry a 'reject_reason'.
+    """
+    valid_by_url: Dict[str, Dict] = {}
+    rejected: List[Dict] = []
+
+    def reject(item: Dict, reason: str) -> None:
+        bad = dict(item)
+        bad['reject_reason'] = reason
+        rejected.append(bad)
+
+    for item in products:
+        try:
+            weight = float(item.get('weight_grams') or 0)
+            price = float(item.get('selling_price') or 0)
+        except (TypeError, ValueError):
+            reject(item, 'non_numeric_weight_or_price')
+            continue
+        purity = normalize_purity(item.get('purity'))
+        if purity is None:
+            reject(item, 'unknown_purity')
+            continue
+        if weight <= 0 or weight > MAX_PRODUCT_WEIGHT_G:
+            reject(item, 'weight_out_of_range')
+            continue
+        if price < 1000:
+            reject(item, 'price_too_low')
+            continue
+        expected = expected_price_with_gst(weight, purity, rate_24k, rate_22k)
+        ratio = price / expected if expected > 0 else 0
+        if not (PLAUSIBLE_PRICE_RATIO_MIN <= ratio <= PLAUSIBLE_PRICE_RATIO_MAX):
+            reject(item, f'implausible_price_ratio_{ratio:.3f}')
+            continue
+
+        clean = dict(item)
+        clean['purity'] = purity
+        clean['url'] = clean_url(item.get('url', ''))
+        clean['expected_price'] = expected
+        clean['spot_price'] = round(expected / weight / (1 + GST_RATE / 100.0), 2)
+        clean['gst_percent'] = GST_RATE
+        clean['price_per_gram'] = round(price / weight, 2)
+        discount = round(((expected - price) / expected) * 100, 2)
+        clean['discount_percent'] = discount
+        clean['premium_percent'] = round(-discount, 2)
+
+        key = clean['url'] or f"{clean.get('source')}|{clean.get('title')}|{weight}"
+        existing = valid_by_url.get(key)
+        if existing is None or price < float(existing.get('selling_price') or 0):
+            valid_by_url[key] = clean
+
+    return list(valid_by_url.values()), rejected
+
 class GoldScraper:
     def __init__(self):
         self.price_calculator = GoldPriceCalculator()
+        self.last_rejected: List[Dict] = []
         self.ajio_headers = {
             'authority': 'www.ajio.com',
             'accept': 'application/json, text/plain, */*',
@@ -960,12 +1042,6 @@ class GoldScraper:
         search_terms = ['gold+coin', 'gold+bar', '24k', '22k', 'coin', 'bar']
         unique_map = {}
 
-        # Pre-cache rate per gram for fast weight estimation when title lacks weight
-        rate_cache = {}
-        for pur in ['24K', '22K', '18K', '14K']:
-            rate_cache[(pur, True)] = self.price_calculator.calculate_expected_price(1.0, pur, True)['total_expected']
-            rate_cache[(pur, False)] = self.price_calculator.calculate_expected_price(1.0, pur, False)['total_expected']
-
         def parse_weight_val(val) -> Optional[float]:
             if not val:
                 return None
@@ -983,7 +1059,7 @@ class GoldScraper:
 
             title_purity, title_weight = self.extract_purity_and_weight(title)
 
-            slug = p.get('slug', '')
+            slug = re.sub(r'\s+', '', p.get('slug', '') or '')
             landing_url = f"https://www.bhimagold.com/products/{slug}" if slug else "https://www.bhimagold.com"
 
             pdp_variants = {}
@@ -1077,11 +1153,13 @@ class GoldScraper:
                         selling_price = float(v_pdp.get('priceDiscounted')) / 100.0
 
                 if selling_price <= 0 and v_prod:
+                    # The product-list API reports special_price in PAISE (it equals priceDiscounted).
+                    # Reading it as rupees inflated price and estimated weight 100x (DATA-2).
                     eattrs = v_prod.get('_eattrs', {}) if isinstance(v_prod, dict) else {}
                     sp = eattrs.get('special_price')
                     if sp:
                         try:
-                            selling_price = float(str(sp).replace(',', ''))
+                            selling_price = float(str(sp).replace(',', '')) / 100.0
                         except Exception:
                             pass
                     if selling_price <= 0 and v_prod.get('priceDiscounted'):
@@ -1112,12 +1190,8 @@ class GoldScraper:
                 product_type = self.determine_product_type(title)
                 is_jewellery = (product_type == 'jewellery')
 
-                # PRIORITY 5 (FALLBACK ONLY): Estimate weight from selling price if all above are missing
-                if not weight or weight < 0.3:
-                    rate_per_gram = rate_cache.get((purity, is_jewellery), 6500.0)
-                    if rate_per_gram > 0:
-                        weight = round(selling_price / rate_per_gram, 2)
-
+                # No weight → skip. Estimating weight from the price made every such item show a
+                # fabricated ~0% premium, so it is no longer done.
                 if not weight or weight < 0.3:
                     continue
 
@@ -2220,7 +2294,16 @@ class GoldScraper:
                     print(f"Unhandled error in future {name}: {e}")
 
         print(f"\n📊 Total products aggregated across all sources: {len(all_products)}")
-        return all_products
+
+        # Plausibility gate + re-pricing against the current benchmark, for every source
+        gold = self.price_calculator.get_live_gold_price()
+        per_gram = gold['gold']['per_gram']
+        valid, rejected = validate_and_clean_products(
+            all_products, float(per_gram['999_landed']), float(per_gram.get('22k_landed') or 0)
+        )
+        self.last_rejected = rejected
+        print(f"✅ Valid: {len(valid)} | 🚫 Quarantined: {len(rejected)}")
+        return valid
 
     def scrape_all_with_cache(self, force_refresh=False):
         """Scrape all sources with caching"""

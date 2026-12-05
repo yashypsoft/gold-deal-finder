@@ -9,7 +9,8 @@ from config import DATABASE_URL, SUBSCRIPTION_PLANS
 logger = logging.getLogger(__name__)
 
 # Fallback SQLite DB path
-SQLITE_DB_PATH = Path(__file__).resolve().parent / "data" / "gold_saas.db"
+# GOLD_DB_PATH lets tests use a throwaway database instead of the real one
+SQLITE_DB_PATH = Path(os.getenv("GOLD_DB_PATH") or (Path(__file__).resolve().parent / "data" / "gold_saas.db"))
 SQLITE_DB_PATH.parent.mkdir(exist_ok=True)
 
 

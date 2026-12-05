@@ -61,14 +61,21 @@ class TestPhase3Suite(unittest.TestCase):
         sniper = RestockSniper(poll_interval_seconds=60)
         # Check initial watch items
         watch_list = sniper.get_watch_list()
-        self.assertGreaterEqual(len(watch_list), 3)
+        self.assertEqual(len(watch_list), 0)  # no placeholder SKUs are seeded
+
+        # Non-retailer URLs are rejected (SSRF protection)
+        with self.assertRaises(ValueError):
+            sniper.add_watch_sku(
+                sku_id="bad", title="x", platform="x", url="http://169.254.169.254/latest/meta-data",
+                weight_grams=1.0,
+            )
 
         # Add custom SKU
         item = sniper.add_watch_sku(
             sku_id="test_sku_101",
             title="Kundan 5g 24K Bar",
             platform="Tata CLiQ",
-            url="https://example.com/test-gold",
+            url="https://www.tatacliq.com/test-gold/p-mp000000000000001",
             weight_grams=5.0,
             purity="24K",
             target_price=70000.0
@@ -79,7 +86,7 @@ class TestPhase3Suite(unittest.TestCase):
         # Status check
         status = sniper.get_status()
         self.assertIn("active_skus_monitored", status)
-        self.assertGreaterEqual(status["active_skus_monitored"], 4)
+        self.assertGreaterEqual(status["active_skus_monitored"], 1)
 
         # Remove custom SKU
         removed = sniper.remove_watch_sku("test_sku_101")
@@ -121,27 +128,20 @@ class TestPhase3Suite(unittest.TestCase):
                 "payment_mode": "RTGS"
             }
         )
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
-        self.assertTrue(data["arbitrage_viable"])
-        self.assertIn("net_profit_inr", data)
-        self.assertIn("annualized_roi_pct", data)
+        # Experimental tools are disabled by default
+        self.assertEqual(resp.status_code, 404)
 
     def test_api_sniper_endpoints(self):
         # Status
         resp = self.client.get("/api/v1/sniper/status")
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
-        self.assertIn("active_skus_monitored", data)
+        self.assertEqual(resp.status_code, 404)
 
-        # WhatsApp test trigger
+        # WhatsApp test trigger is never public
         resp_wa = self.client.post(
             "/api/v1/alerts/test-whatsapp",
             json={"phone": "+91 9988776655"}
         )
-        self.assertEqual(resp_wa.status_code, 200)
-        wa_data = resp_wa.json()
-        self.assertEqual(wa_data["status"], "simulated")
+        self.assertEqual(resp_wa.status_code, 404)
 
 
 if __name__ == "__main__":

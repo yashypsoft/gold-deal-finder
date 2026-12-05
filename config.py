@@ -1,20 +1,49 @@
 import os
 import logging
+from logging.handlers import RotatingFileHandler
 from dotenv import load_dotenv
 
-# Setup logging
+load_dotenv()
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+# Logging: rotate the file so it cannot fill the disk, and also log to stdout (journald)
+LOG_FILE = os.getenv('LOG_FILE', 'gold_deal_finder.log')
+LOG_MAX_BYTES = int(os.getenv('LOG_MAX_BYTES', str(5 * 1024 * 1024)))
+LOG_BACKUP_COUNT = int(os.getenv('LOG_BACKUP_COUNT', '3'))
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('gold_deal_finder.log'),
-        # logging.StreamHandler()
+        RotatingFileHandler(LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT),
+        logging.StreamHandler(),
     ]
 )
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+# Runtime environment & security
+APP_ENV = os.getenv('APP_ENV', 'development').lower()
+# Admin token protects operational endpoints (scan, cache, sniper, test alerts).
+# If unset, those endpoints are disabled entirely.
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
+CORS_ORIGINS = [
+    o.strip() for o in os.getenv(
+        'CORS_ORIGINS', 'https://gold-deal.yashprajapati.com,http://localhost:8000,http://127.0.0.1:8000'
+    ).split(',') if o.strip()
+]
+
+# Feature flags. Both are OFF by default (see docs/PROJECT_AUDIT.md SEC-1, FAKE-1..3).
+# Subscriptions: mock payment flow, VIP plans, shared user profile.
+ENABLE_SUBSCRIPTIONS = _env_bool('ENABLE_SUBSCRIPTIONS', False)
+# Experimental tools: sub-spot arbitrage radar, buyback ROI, restock sniper, viral receipts, WhatsApp test.
+ENABLE_EXPERIMENTAL_TOOLS = _env_bool('ENABLE_EXPERIMENTAL_TOOLS', False)
+
+# Optional error tracking
+SENTRY_DSN = os.getenv('SENTRY_DSN', '')
 
 # Telegram Configuration
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', 'YOUR_BOT_TOKEN')
@@ -29,8 +58,9 @@ AJIO_API_URL = "https://www.ajio.com/api/search"
 MYNTRA_API_URL = "https://www.myntra.com/gateway/v4/search"
 MYNTRA_PROXY = os.getenv('MYNTRA_PROXY', '')
 
-# GST Rate (for India)
-GST_RATE = 0  # 3% GST on gold
+# GST on gold in India is 3%. Jeweller board rates are quoted before GST and
+# retail listings include it, so the benchmark adds GST before comparing.
+GST_RATE = float(os.getenv('GST_RATE', '3'))
 
 # Purity to karat mapping
 PURITY_MAPPING = {
@@ -40,6 +70,9 @@ PURITY_MAPPING = {
     '14K': 0.585,
     '916': 0.9167,
     '999': 0.999,
+    '995': 0.995,
+    '9K': 0.375,
+    '375': 0.375,
     '750': 0.750,
     '585': 0.585
 }
@@ -80,6 +113,17 @@ LANDED_MULTIPLIER = 1.11
 RETAIL_SPREAD = 700
 RTGS_DISCOUNT = 600
 JEWELLERY_PREMIUM_22K = 1200
+
+# Benchmark freshness: older than this and the UI shows a "rates delayed" warning
+BENCHMARK_STALE_AFTER_SECONDS = int(os.getenv('BENCHMARK_STALE_AFTER_SECONDS', '7200'))
+# A dealer rate more than this fraction below the median of the others is treated as a bad fetch
+BENCHMARK_OUTLIER_BELOW_MEDIAN = float(os.getenv('BENCHMARK_OUTLIER_BELOW_MEDIAN', '0.08'))
+
+# Plausibility gate: listings priced outside these multiples of the benchmark
+# (metal value incl. GST) are quarantined as likely parse errors, not shown.
+PLAUSIBLE_PRICE_RATIO_MIN = float(os.getenv('PLAUSIBLE_PRICE_RATIO_MIN', '0.5'))
+PLAUSIBLE_PRICE_RATIO_MAX = float(os.getenv('PLAUSIBLE_PRICE_RATIO_MAX', '1.6'))
+MAX_PRODUCT_WEIGHT_G = float(os.getenv('MAX_PRODUCT_WEIGHT_G', '1000'))
 
 # Cache settings
 CACHE_TTL = int(os.getenv('CACHE_TTL', '3600'))  # 1 hour

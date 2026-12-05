@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-    <title>Gold Deal Finder — Market Intelligence</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gold Deal Finder — True Price per Gram of Real Gold in India</title>
+    <meta name="description" content="Compare gold coin, bar and jewellery prices across 13 Indian retailers by true price per gram, including GST, against today's lowest jeweller board rate.">
     <!-- Favicon -->
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
     <link rel="alternate icon" href="/static/favicon.svg">
@@ -13,11 +14,11 @@
     <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <!-- Icon & Library Dependencies -->
     <link href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.5.2/css/all.min.css" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/vue@2.7.14/dist/vue.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vue@2.7.14/dist/vue.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/axios@1.6.2/dist/axios.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
     <!-- Design System CSS -->
-    <link rel="stylesheet" href="/static/style.css?v=20260902_v4">
+    <link rel="stylesheet" href="/static/style.css?v=20261205_p1">
 </head>
 <body>
     <div id="app" class="app-container" v-cloak>
@@ -32,17 +33,17 @@
                         <i class="fa-solid fa-coins"></i>
                     </div>
                     <span class="brand-name">Gold Deal Finder</span>
-                    <span class="brand-badge">PRO</span>
                 </a>
             </div>
 
             <div class="header-center">
                 <div class="spot-price-ticker" v-if="spotPrice">
                     <div class="spot-pulse"></div>
-                    <span class="spot-label">999 Spot:</span>
-                    <span class="spot-val">{{ formatCurrency(liveSpotPrice) }}/g</span>
+                    <span class="spot-label">24K:</span>
+                    <span class="spot-val">{{ liveSpotPrice > 0 ? formatCurrency(liveSpotPrice) + '/g' : 'Unavailable' }}</span>
                     <span class="spot-label" style="margin-left: 0.4rem;">22K:</span>
-                    <span class="spot-val">{{ formatCurrency(liveSpotPrice * 0.916) }}/g</span>
+                    <span class="spot-val">{{ karatRates['22'] > 0 ? formatCurrency(karatRates['22']) + '/g' : '—' }}</span>
+                    <span class="spot-label" style="margin-left: 0.4rem;">(before GST)</span>
                 </div>
                 <div class="spot-price-ticker" v-if="lastFetchedAt || latestScanTimestamp" style="margin-left: 0.6rem;" title="All market & store data auto-updates every hour">
                     <i class="fa-regular fa-clock" style="color: #fbbf24;"></i>
@@ -78,14 +79,14 @@
                     <i class="fa-solid" :class="darkMode ? 'fa-sun' : 'fa-moon'"></i>
                 </button>
 
-                <!-- Pro Upgrade Action -->
-                <button class="btn-primary" style="background: linear-gradient(135deg, #d97706, #f59e0b); border: none; font-weight: 700; gap: 0.4rem; padding: 0.45rem 0.85rem;" @click="openProModal()">
+                <!-- Pro Upgrade Action (only when subscriptions are enabled) -->
+                <button v-if="features.subscriptions" class="btn-primary" style="background: linear-gradient(135deg, #d97706, #f59e0b); border: none; font-weight: 700; gap: 0.4rem; padding: 0.45rem 0.85rem;" @click="openProModal()">
                     <i class="fa-solid fa-crown" style="color: #fff;"></i>
                     <span>{{ userIsPro ? 'PRO ACTIVE' : 'UPGRADE PRO' }}</span>
                 </button>
 
-                <!-- Run Scan Primary Action with Store Selector Options -->
-                <div class="scan-button-group">
+                <!-- Run Scan: operator only (visit /#admin to sign in) -->
+                <div class="scan-button-group" v-if="isAdmin">
                     <button class="btn-primary scan-main-btn" @click="openScanModal" :title="scanning ? 'View Live Scan Progress' : 'Run Scan (' + selectedScanSites.length + ' stores)'">
                         <i class="fa-solid" :class="scanning ? 'fa-circle-notch fa-spin' : 'fa-bolt'"></i>
                         <span>{{ scanning ? 'Scanning (' + selectedScanSites.length + ')...' : 'Run Scan (' + selectedScanSites.length + ')' }}</span>
@@ -114,8 +115,8 @@
                         <span class="nav-badge">{{ scans.length }}</span>
                     </a>
 
-                    <div class="nav-section-label">Arbitrage & Alpha</div>
-                    <a class="nav-item" :class="{ 'active': activeTab === 'arbitrage' }" @click.preventDefault="switchTab('arbitrage')">
+                    <div class="nav-section-label">Market Tools</div>
+                    <a v-if="features.experimental_tools" class="nav-item" :class="{ 'active': activeTab === 'arbitrage' }" @click.preventDefault="switchTab('arbitrage')">
                         <i class="fa-solid fa-bolt" style="color: #f59e0b;"></i>
                         <span>Sub-Spot Radar</span>
                         <span class="nav-badge" style="background: #ef4444; color: #fff;" v-if="subSpotDeals.length">{{ subSpotDeals.length }}</span>
@@ -129,17 +130,17 @@
                         <i class="fa-solid fa-credit-card" style="color: #10b981;"></i>
                         <span>Card Stacker</span>
                     </a>
-                    <a class="nav-item" :class="{ 'active': activeTab === 'buyback' }" @click.preventDefault="switchTab('buyback')">
+                    <a v-if="features.experimental_tools" class="nav-item" :class="{ 'active': activeTab === 'buyback' }" @click.preventDefault="switchTab('buyback')">
                         <i class="fa-solid fa-scale-balanced" style="color: #ec4899;"></i>
                         <span>Reverse Buyback</span>
                         <span class="nav-badge" style="background: #ec4899; color: #fff;">Terminal</span>
                     </a>
-                    <a class="nav-item" :class="{ 'active': activeTab === 'sniper' }" @click.preventDefault="switchTab('sniper')">
+                    <a v-if="features.experimental_tools" class="nav-item" :class="{ 'active': activeTab === 'sniper' }" @click.preventDefault="switchTab('sniper')">
                         <i class="fa-solid fa-crosshairs" style="color: #06b6d4;"></i>
                         <span>Restock Sniper</span>
                         <span class="nav-badge" style="background: #06b6d4; color: #fff;">Live</span>
                     </a>
-                    <a class="nav-item" :class="{ 'active': activeTab === 'vip-plans' }" @click.preventDefault="switchTab('vip-plans')">
+                    <a v-if="features.subscriptions" class="nav-item" :class="{ 'active': activeTab === 'vip-plans' }" @click.preventDefault="switchTab('vip-plans')">
                         <i class="fa-solid fa-crown" style="color: #eab308;"></i>
                         <span>Pro Membership</span>
                         <span class="nav-badge" style="background: #eab308; color: #000; font-weight: 700;">PRO</span>
@@ -163,6 +164,10 @@
                 </div>
 
                 <div class="sidebar-nav" style="border-top: 1px solid var(--border-subtle); padding-top: 0.5rem;">
+                    <a class="nav-item" @click.preventDefault="showMethodology = true">
+                        <i class="fa-solid fa-circle-info"></i>
+                        <span>How we calculate</span>
+                    </a>
                     <a class="nav-item" @click.preventDefault="showSourcesInfo = true">
                         <i class="fa-solid fa-server"></i>
                         <span>Data Sources</span>
@@ -172,15 +177,23 @@
 
             <!-- Main Content Surface -->
             <main class="app-main">
+                <!-- Benchmark freshness warning -->
+                <div v-if="activeTab === 'products' && benchmarkIsStale" role="alert" style="margin-bottom: 1rem; padding: 0.75rem 1rem; border-radius: var(--radius-md); border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); color: var(--text-primary); font-size: 0.85rem;">
+                    <i class="fa-solid fa-triangle-exclamation" style="color: #f59e0b; margin-right: 0.4rem;"></i>
+                    <strong>Gold rates may be delayed.</strong>
+                    <span v-if="benchmarkInfo && benchmarkInfo.fetched_at">The latest jeweller rate we could fetch is from {{ benchmarkAgeText }}. Premiums below are based on it.</span>
+                    <span v-else>We couldn't fetch today's jeweller rates, so premiums can't be calculated right now.</span>
+                </div>
+
                 <!-- Market Status Metrics Row -->
                 <section class="market-status-bar" v-if="activeTab === 'products'">
                     <div class="metric-pill">
                         <div class="metric-header">
-                            <span class="metric-title">Lowest Dealer Benchmark (999)</span>
+                            <span class="metric-title">Today's Lowest Board Rate (24K)</span>
                             <i class="fa-solid fa-chart-line metric-icon"></i>
                         </div>
-                        <div class="metric-value">{{ formatCurrency(liveSpotPrice) }}</div>
-                        <div class="metric-sub">{{ lowestDealerRate ? ('#1 ' + lowestDealerRate.brand + ' Rate/g') : 'Landed Rate per gram' }}</div>
+                        <div class="metric-value">{{ liveSpotPrice > 0 ? formatCurrency(liveSpotPrice) : 'Unavailable' }}</div>
+                        <div class="metric-sub">{{ lowestDealerRate ? (lowestDealerRate.brand + ' · per gram, before GST') : 'Live jeweller rates unavailable' }}<span v-if="benchmarkAgeText"> · {{ benchmarkAgeText }}</span></div>
                     </div>
 
                     <div class="metric-pill">
@@ -212,14 +225,14 @@
 
                     <div class="metric-pill">
                         <div class="metric-header">
-                            <span class="metric-title">Best Deal Savings</span>
+                            <span class="metric-title">Lowest Premium Listing</span>
                             <i class="fa-solid fa-tag metric-icon" style="color: var(--success);"></i>
                         </div>
-                        <div class="metric-value" style="color: var(--success);">
-                            {{ bestCurrentDeal ? formatCurrency(Math.max(0, getProductSavingsRupees(bestCurrentDeal))) : '₹0' }}
+                        <div class="metric-value" :style="{ color: bestCurrentDeal ? premiumColor(bestCurrentDeal) : 'var(--text-muted)' }">
+                            {{ bestCurrentDeal ? formatPremium(bestCurrentDeal) : '—' }}
                         </div>
                         <div class="metric-sub" v-if="bestCurrentDeal">
-                            {{ formatPercent(getProductDiscountPercent(bestCurrentDeal)) }} below benchmark
+                            {{ bestCurrentDeal.source }} · {{ formatWeight(bestCurrentDeal.weight_grams) }} {{ bestCurrentDeal.purity }} · incl. GST
                         </div>
                     </div>
                 </section>
@@ -255,9 +268,9 @@
                         <div class="matrix-top-bar">
                             <div class="matrix-title">
                                 <i class="fa-solid fa-coins"></i>
-                                <span>Live Landed Benchmarks ({{ multiKaratMatrix.unitLabel }})</span>
+                                <span>Today's Lowest Board Rate, before GST ({{ multiKaratMatrix.unitLabel }})</span>
                                 <span class="rate-banner-tag" style="font-size: 0.72rem; padding: 2px 8px; margin-left: 0.5rem; background: rgba(21, 128, 61, 0.15); color: var(--success); border: 1px solid rgba(21, 128, 61, 0.3);" v-if="lowestDealerRate">
-                                    <i class="fa-solid fa-trophy" style="margin-right: 3px;"></i>Lowest of 7: {{ lowestDealerRate.brand }} (₹{{ formatNumber(lowestDealerRate.rate_24k) }}/g)
+                                    <i class="fa-solid fa-trophy" style="margin-right: 3px;"></i>Lowest of {{ sortedDealerRates.filter(c => c.live).length }} live: {{ lowestDealerRate.brand }} (₹{{ formatNumber(lowestDealerRate.rate_24k) }}/g)
                                 </span>
                             </div>
                             <div class="segmented-group">
@@ -319,13 +332,25 @@
                                 </div>
                                 <span class="rate-banner-tag" :style="{ background: card.rank === 1 ? 'rgba(21, 128, 61, 0.15)' : card.tag_bg, color: card.rank === 1 ? 'var(--success)' : card.tag_color, borderColor: card.rank === 1 ? 'rgba(21, 128, 61, 0.3)' : card.tag_border }">
                                     <i class="fa-solid fa-trophy" v-if="card.rank === 1" style="margin-right: 3px;"></i>
-                                    {{ card.rank === 1 ? '#1 LOWEST RATE' : '#' + card.rank + ' ' + card.tag }}
+                                    {{ !card.live ? 'RATE UNAVAILABLE' : (card.rank === 1 ? '#1 LOWEST RATE' : '#' + card.rank + ' ' + card.tag) }}
                                 </span>
                             </div>
 
-                            <div class="rate-banner-body">
+                            <div class="rate-banner-body" v-if="!card.live">
                                 <div class="rate-metric">
-                                    <span class="rate-label">24K Gold Rate (999)</span>
+                                    <span class="rate-label">Live rate could not be fetched</span>
+                                    <span class="rate-footnote">{{ card.data.outlier ? 'Excluded: far below other jewellers (likely a bad read)' : 'We never show an estimated rate.' }}</span>
+                                </div>
+                                <div class="rate-actions">
+                                    <a :href="card.data.source_url" target="_blank" rel="noopener" class="btn-rate-link">
+                                        <span>{{ card.site_label }}</span>
+                                        <i class="fa-solid fa-arrow-up-right-from-square"></i>
+                                    </a>
+                                </div>
+                            </div>
+                            <div class="rate-banner-body" v-else>
+                                <div class="rate-metric">
+                                    <span class="rate-label">24K Gold Rate (999){{ card.data.includes_gst ? ' · incl. GST' : '' }}</span>
                                     <div class="rate-value">
                                         <span class="currency-symbol">₹</span>{{ formatNumber(card.data.rate_24k_per_g) }}<span class="unit">/g</span>
                                     </div>
@@ -387,17 +412,18 @@
                                 <option v-for="purity in uniquePurities" :key="purity" :value="purity">{{ purity }}</option>
                             </select>
 
-                            <!-- Min Discount -->
-                            <select class="select-control" v-model.number="filters.min_discount">
-                                <option :value="-100">Min Discount: Any</option>
-                                <option :value="0">0%+ (At/Below Benchmark)</option>
-                                <option :value="5">5%+ Discount</option>
-                                <option :value="10">10%+ Super Deal</option>
+                            <!-- Max premium over today's rate (stored as min_discount = -premium) -->
+                            <select class="select-control" v-model.number="filters.min_discount" title="Premium over today's rate, incl. GST">
+                                <option :value="-100">Premium: Any</option>
+                                <option :value="0">At or below today's rate</option>
+                                <option :value="-3">Premium ≤ 3%</option>
+                                <option :value="-5">Premium ≤ 5%</option>
+                                <option :value="-10">Premium ≤ 10%</option>
                             </select>
 
                             <!-- Sort By -->
                             <select class="select-control" v-model="sortBy" @change="onSortByChange">
-                                <option value="discount_percent">Sort: Best Discount</option>
+                                <option value="discount_percent">Sort: Lowest Premium</option>
                                 <option value="price_per_gram">Sort: Lowest Price/g</option>
                                 <option value="selling_price">Sort: Lowest Total Price</option>
                                 <option value="weight_grams">Sort: Highest Weight</option>
@@ -422,7 +448,7 @@
                             <span class="filter-chip" v-if="filters.search">Search: "{{ filters.search }}" <button @click="filters.search = ''">×</button></span>
                             <span class="filter-chip" v-if="filters.source">Source: {{ filters.source }} <button @click="filters.source = ''">×</button></span>
                             <span class="filter-chip" v-if="filters.purity">Purity: {{ filters.purity }} <button @click="filters.purity = ''">×</button></span>
-                            <span class="filter-chip" v-if="filters.min_discount > -100">Discount ≥ {{ filters.min_discount }}% <button @click="filters.min_discount = -100">×</button></span>
+                            <span class="filter-chip" v-if="filters.min_discount > -100">{{ filters.min_discount === 0 ? 'At/below rate' : 'Premium ≤ ' + (-filters.min_discount) + '%' }} <button @click="filters.min_discount = -100">×</button></span>
                             <span class="filter-chip" v-if="filters.min_weight > 0">Weight ≥ {{ filters.min_weight }}g <button @click="filters.min_weight = 0">×</button></span>
                             <span class="filter-chip" v-if="filters.max_weight < 100">Weight ≤ {{ filters.max_weight }}g <button @click="filters.max_weight = 100">×</button></span>
                             <span class="filter-chip" v-if="filters.onlyFavorites">Shortlisted Only <button @click="filters.onlyFavorites = false">×</button></span>
@@ -439,7 +465,7 @@
                     <div class="chart-card" style="text-align: center; padding: 3rem 1rem;" v-else-if="!paginatedProducts.length">
                         <i class="fa-solid fa-box-open" style="font-size: 2.5rem; color: var(--text-muted); margin-bottom: 0.75rem;"></i>
                         <div style="font-size: 1.1rem; font-weight: 700; color: var(--text-primary);">No gold products match your filters</div>
-                        <p style="color: var(--text-secondary); margin-top: 0.25rem;">Try adjusting search terms, source, purity, or discount thresholds.</p>
+                        <p style="color: var(--text-secondary); margin-top: 0.25rem;">Try adjusting search terms, source, purity, or the premium filter.</p>
                         <button class="btn-primary" style="margin: 1rem auto 0; width: fit-content;" @click="resetFilters">Reset Filters</button>
                     </div>
 
@@ -448,7 +474,7 @@
                         <article class="product-card" :class="{ 'best-deal-card': isTopTierDeal(product) }" v-for="product in paginatedProducts" :key="product.url">
                             <div class="card-top-bar">
                                 <span class="vendor-badge">{{ product.source || 'UNKNOWN' }}</span>
-                                <span class="best-value-tag" v-if="isTopTierDeal(product)">BEST VALUE</span>
+                                <span class="best-value-tag" v-if="isTopTierDeal(product)">AT/BELOW RATE</span>
                             </div>
 
                             <div class="card-image-wrap">
@@ -470,12 +496,12 @@
                                 <div class="card-price-matrix">
                                     <div class="price-main-row">
                                         <span class="selling-price">{{ formatCurrency(product.selling_price) }}</span>
-                                        <span class="expected-price" :title="'Benchmark: ₹' + formatNumber(getProductExpectedPrice(product)) + ' (Based on lowest 7 dealer rate: ' + formatCurrency(getProductBenchmarkRate(product)) + '/g)'">{{ formatCurrency(getProductExpectedPrice(product)) }}</span>
+                                        <span class="expected-price" :title="'Metal value at today\'s lowest board rate (' + formatCurrency(getProductBenchmarkRate(product)) + '/g) plus 3% GST'">{{ formatCurrency(getProductExpectedPrice(product)) }}</span>
                                     </div>
                                     <div class="price-sub-row">
                                         <span>Rate: <strong>{{ formatCurrency(product.price_per_gram) }}/g</strong></span>
-                                        <span :style="{ color: getProductDiscountPercent(product) >= 0 ? 'var(--success)' : 'var(--danger)', fontWeight: 700 }">
-                                            {{ formatPercent(getProductDiscountPercent(product)) }}
+                                        <span :style="{ color: premiumColor(product), fontWeight: 700 }" title="Premium over metal value at today's rate, incl. GST" @click="showMethodology = true">
+                                            {{ formatPremium(product) }}
                                         </span>
                                     </div>
                                 </div>
@@ -499,8 +525,8 @@
                                     <button class="btn-shortlist-icon" style="color: #25d366;" @click="shareProductOnWhatsApp(product)" title="Share this deal on WhatsApp">
                                         <i class="fa-brands fa-whatsapp"></i>
                                     </button>
-                                    <a :href="product.url" target="_blank" rel="noopener" class="btn-view-deal">
-                                        <span>View Deal</span>
+                                    <a :href="product.url" target="_blank" rel="noopener nofollow" class="btn-view-deal">
+                                        <span>View on {{ product.source }}</span>
                                         <i class="fa-solid fa-arrow-up-right-from-square" style="font-size: 0.7rem;"></i>
                                     </a>
                                 </div>
@@ -549,8 +575,8 @@
                                     <th>Scan ID</th>
                                     <th>Date & Time</th>
                                     <th>Products</th>
-                                    <th>Good Deals (≥10%)</th>
-                                    <th>Avg Discount</th>
+                                    <th>At/Below Rate</th>
+                                    <th>Avg Premium</th>
                                     <th>Status</th>
                                     <th>Action</th>
                                 </tr>
@@ -561,8 +587,8 @@
                                     <td>{{ formatDateTime(scan.timestamp) }}</td>
                                     <td class="num-tabular">{{ scan.total_products }}</td>
                                     <td class="num-tabular" style="color: var(--success); font-weight: 700;">{{ scan.good_deals }}</td>
-                                    <td class="num-tabular" :style="{ color: scan.avg_discount >= 0 ? 'var(--success)' : 'var(--danger)' }">
-                                        {{ formatPercent(scan.avg_discount) }}
+                                    <td class="num-tabular">
+                                        {{ (scan.avg_discount <= 0 ? '+' : '−') + Math.abs(scan.avg_discount).toFixed(1) + '%' }}
                                     </td>
                                     <td>
                                         <span class="brand-badge" v-if="scan.scan_id === latestScanId">LATEST</span>
@@ -722,10 +748,10 @@
                                     <th>Vendor</th>
                                     <th>Weight & Purity</th>
                                     <th>Selling Price</th>
-                                    <th>Expected Price</th>
-                                    <th>Savings</th>
+                                    <th>Metal Value (incl. GST)</th>
+                                    <th>Difference</th>
                                     <th>Price / Gram</th>
-                                    <th>Discount</th>
+                                    <th>Premium</th>
                                     <th>Action</th>
                                 </tr>
                             </thead>
@@ -741,14 +767,14 @@
                                     <td>{{ formatWeight(product.weight_grams) }} · {{ product.purity }}</td>
                                     <td class="num-tabular" style="font-weight: 700;">{{ formatCurrency(product.selling_price) }}</td>
                                     <td class="num-tabular" style="color: var(--text-muted);">{{ formatCurrency(getProductExpectedPrice(product)) }}</td>
-                                    <td class="num-tabular" style="color: var(--success); font-weight: 700;">{{ getProductSavingsFormatted(product) }}</td>
+                                    <td class="num-tabular">{{ getProductSavingsFormatted(product) }}</td>
                                     <td class="num-tabular">{{ formatCurrency(product.price_per_gram) }}/g</td>
-                                    <td class="num-tabular" :style="{ color: getProductDiscountPercent(product) >= 0 ? 'var(--success)' : 'var(--danger)', fontWeight: 700 }">
-                                        {{ formatPercent(getProductDiscountPercent(product)) }}
+                                    <td class="num-tabular" :style="{ color: premiumColor(product), fontWeight: 700 }">
+                                        {{ formatPremium(product) }}
                                     </td>
                                     <td>
                                         <div style="display: flex; align-items: center; gap: 0.4rem;">
-                                            <a :href="product.url" target="_blank" rel="noopener" class="btn-primary" style="height: 28px; font-size: 0.75rem;">View Deal</a>
+                                            <a :href="product.url" target="_blank" rel="noopener nofollow" class="btn-primary" style="height: 28px; font-size: 0.75rem;">View on {{ product.source }}</a>
                                             <button class="btn-icon" style="width: 28px; height: 28px;" @click="toggleFavorite(product)"><i class="fa-solid fa-trash"></i></button>
                                         </div>
                                     </td>
@@ -1296,11 +1322,11 @@
                     </div>
 
                     <!-- Non-Pro FOMO Banner -->
-                    <div v-if="!userIsPro" style="margin-top: 2rem; background: linear-gradient(135deg, rgba(217, 119, 6, 0.1), rgba(234, 179, 8, 0.05)); border: 2px dashed var(--gold); border-radius: var(--radius-lg); padding: 2rem; text-align: center;">
+                    <div v-if="features.subscriptions && !userIsPro" style="margin-top: 2rem; background: linear-gradient(135deg, rgba(217, 119, 6, 0.1), rgba(234, 179, 8, 0.05)); border: 2px dashed var(--gold); border-radius: var(--radius-lg); padding: 2rem; text-align: center;">
                         <i class="fa-solid fa-lock" style="font-size: 2.5rem; color: var(--gold); margin-bottom: 0.75rem;"></i>
                         <h3 style="margin: 0 0 0.5rem 0; font-size: 1.4rem; font-weight: 800;">🔒 Pro Exclusive: Sub-Second Restock Alerts</h3>
                         <p style="color: var(--text-secondary); max-width: 550px; margin: 0 auto 1.25rem auto; font-size: 0.95rem;">
-                            Sub-spot deals typically sell out in 3 to 6 minutes. Free members receive alerts after 15 minutes. Join <strong>Gold Deal Pro</strong> to get sub-second WhatsApp and VIP Telegram notifications with 1-click cart links.
+                            Alerts for listings at or below today's rate are planned. Join the waitlist to hear when they launch.
                         </p>
                         <button class="btn-primary" style="background: linear-gradient(135deg, #d97706, #f59e0b); border: none; font-weight: 700; padding: 0.75rem 1.75rem; font-size: 1rem;" @click="openProModal()">
                             <i class="fa-solid fa-crown"></i> Unlock All Sub-Spot Deals (From ₹599/mo)
@@ -1878,7 +1904,7 @@
                     <input type="text" class="palette-search-input" placeholder="Type a command or filter term..." v-model="paletteQuery" ref="paletteInput">
                 </div>
                 <div class="palette-results">
-                    <div class="palette-item" @click="runScanCommand">
+                    <div class="palette-item" v-if="isAdmin" @click="runScanCommand">
                         <span><i class="fa-solid fa-bolt" style="margin-right: 0.5rem; color: var(--gold);"></i> Trigger New Market Scan</span>
                         <span class="font-mono" style="font-size: 0.72rem; color: var(--text-muted);">Action</span>
                     </div>
@@ -1952,12 +1978,29 @@
             </div>
         </div>
 
+        <!-- How We Calculate (methodology) Modal -->
+        <div class="palette-overlay" v-if="showMethodology" @click.self="showMethodology = false">
+            <div class="palette-box" style="padding: 1.25rem; max-width: 620px;">
+                <h3 style="font-size: 1.1rem; font-weight: 700; margin-bottom: 0.75rem;">How we calculate the premium</h3>
+                <div style="color: var(--text-secondary); font-size: 0.88rem; line-height: 1.6;">
+                    <p><strong>1. Today's rate.</strong> We fetch live board rates from up to 7 jewellers (Bhima, Kalyan, Tanishq, MMTC-PAMP, Jos Alukkas, Joyalukkas, Malabar) and use the <em>lowest</em> 24K and 22K rate per gram. Board rates are quoted before GST; MMTC-PAMP's quote includes GST, so we remove it before comparing. A rate that fails to load is never replaced with an estimate, and a rate far below all the others is ignored as a likely bad read.</p>
+                    <p><strong>2. Metal value.</strong> For each listing: weight × purity rate (24K, 99.5%, 22K, 18K…) × 1.03 for 3% GST. This is what the gold alone would cost at today's rate.</p>
+                    <p><strong>3. Premium.</strong> Listing price ÷ metal value − 1. A coin at +4% costs 4% more than its gold at today's rate, which covers making charges, minting and retailer margin. Below 0% means it is selling under today's rate.</p>
+                    <p><strong>4. Quality checks.</strong> Listings whose price is implausible for their weight and purity (usually a misread weight) are held back rather than shown.</p>
+                    <p style="margin-bottom: 0;"><strong>Limits.</strong> Weights and purity are read from retailer listings and can be wrong; check the retailer's page before buying. Bank and coupon offers are not included. This is information, not financial advice.</p>
+                </div>
+                <div style="display: flex; justify-content: flex-end; margin-top: 1rem;">
+                    <button class="btn-primary" @click="showMethodology = false">Close</button>
+                </div>
+            </div>
+        </div>
+
         <!-- Data Sources Info Modal -->
         <div class="palette-overlay" v-if="showSourcesInfo" @click.self="showSourcesInfo = false">
             <div class="palette-box" style="padding: 1.25rem;">
                 <h3 style="font-size: 1.1rem; font-weight: 700; margin-bottom: 0.5rem;">Data Sources & Coverage</h3>
                 <p style="color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 1rem;">
-                    Gold Deal Finder scrapes live listings from major Indian bullion dealers and e-commerce platforms including Bhima Gold, Candere, Kalyan Jewellers, AJIO, Myntra, Malabar Gold, Bluestone, Tanishq, Augmont, MMTC-PAMP, and Aspect Bullion Refinery. Prices are compared against live landed spot benchmark values.
+                    Gold Deal Finder checks listings from 13 retailers: AJIO, Myntra, Candere (Kalyan), Bhima Gold, Tanishq, MMTC-PAMP, Jos Alukkas, Joyalukkas, Malabar Gold, Shopsy, Flipkart, Amazon and Tata CLiQ. Prices refresh about once an hour. If a retailer can't be reached, its last successful listings stay visible until the next scan. Each price is compared with today's lowest live jeweller board rate plus 3% GST.
                 </p>
                 <div style="display: flex; justify-content: flex-end;">
                     <button class="btn-primary" @click="showSourcesInfo = false">Close</button>
@@ -2310,6 +2353,6 @@
     </div>
 
     <!-- Application JavaScript logic -->
-    <script src="/static/app.js?v=20260902_v4"></script>
+    <script src="/static/app.js?v=20261205_p1"></script>
 </body>
 </html>

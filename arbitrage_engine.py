@@ -20,10 +20,12 @@ class ArbitrageEngine:
             r999 = float(gold_rates.get("999_spot", 0))
             r22k = float(gold_rates.get("22k_spot", 0))
             if r999 > 1000:
-                return {"24K": r999, "22K": r22k or (r999 * 0.9167), "18K": r999 * 0.75}
+                return {"24K": r999, "995": r999 * 0.995 / 0.999, "22K": r22k or (r999 * 0.9167),
+                        "18K": r999 * 0.75, "14K": r999 * 0.585}
         except Exception as e:
             logger.warning(f"Failed to fetch live rates for arbitrage: {e}")
-        return {"24K": 15800.0, "22K": 14400.0, "18K": 11800.0}
+        # No live rate: return nothing rather than a made-up one (PROJECT_AUDIT DATA-5)
+        return {}
 
     def evaluate_product_arbitrage(
         self,
@@ -41,7 +43,7 @@ class ArbitrageEngine:
         is_jewellery = bool(product.get("is_jewellery", False))
 
         # Benchmark spot rate
-        spot_rate = spot_rates.get(purity, spot_rates.get("24K", 7400.0))
+        spot_rate = spot_rates.get(purity) or spot_rates.get("24K")
 
         # Extract or assume coupon discount
         coupon_disc = float(product.get("coupon_discount", 0))
@@ -118,6 +120,10 @@ class ArbitrageEngine:
         and logs to the database.
         """
         spot_rates = self.get_live_spot_rates()
+        if not spot_rates:
+            return {"spot_rates": {}, "total_scanned": len(products), "sub_spot_count": 0, "low_making_count": 0,
+                    "total_potential_arbitrage_inr": 0, "sub_spot_deals": [], "low_making_deals": [],
+                    "all_evaluated": [], "benchmark_unavailable": True}
         evaluated_deals = []
         sub_spot_deals = []
         low_making_deals = []

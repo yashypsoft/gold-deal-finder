@@ -36,7 +36,8 @@ class TestDealerRatesBenchmark(unittest.TestCase):
     def test_product_metrics_benchmark_comparison(self):
         gold_data = self.calculator.get_live_gold_price()
         expected = self.calculator.calculate_expected_price(1.0, "24K", is_jewellery=False)
-        self.assertEqual(expected["total_expected"], gold_data["spot_price_per_gram"])
+        # Expected price = pre-GST board rate + 3% GST
+        self.assertAlmostEqual(expected["total_expected"], round(gold_data["spot_price_per_gram"] * 1.03, 2), places=1)
 
 
 if __name__ == "__main__":

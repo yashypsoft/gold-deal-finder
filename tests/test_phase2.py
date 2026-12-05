@@ -64,19 +64,13 @@ class TestPhase2(unittest.TestCase):
         self.assertIn("#GoldPrice", tweet)
 
     def test_marketing_receipt_api(self):
+        # Disabled by default; and it no longer falls back to a fabricated deal
         res = self.client.get("/api/v1/marketing/receipt")
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertEqual(data["status"], "success")
-        self.assertIn("ascii_receipt", data)
-        self.assertIn("tweet_copy", data)
-        self.assertIn("svg_url", data)
+        self.assertEqual(res.status_code, 404)
 
     def test_marketing_receipt_svg_api(self):
         res = self.client.get("/api/v1/marketing/receipt/svg")
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.headers["content-type"], "image/svg+xml")
-        self.assertIn("<svg", res.text)
+        self.assertEqual(res.status_code, 404)
 
 
 if __name__ == "__main__":

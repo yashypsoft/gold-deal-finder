@@ -196,15 +196,16 @@ class SGBScreener:
         nse_ts = payload.get("timestamp") if isinstance(payload, dict) else None
         return rows, nse_ts
 
-    def get_live_spot_gold_rate(self) -> float:
+    def get_live_spot_gold_rate(self) -> Optional[float]:
+        """Live 24K benchmark per gram, or None. Never a hard-coded rate (see PROJECT_AUDIT DATA-5)."""
         try:
             rates = self.price_calculator.get_live_gold_price()
             spot = rates.get("gold", {}).get("per_gram", {}).get("999_spot", 0)
-            if spot > 1000:
+            if spot and float(spot) > 1000:
                 return float(spot)
         except Exception as e:
             logger.warning(f"Error fetching live spot for SGB: {e}")
-        return 15800.0  # Current 2026 24K benchmark rate per gram
+        return None
 
     def calculate_ytm(
         self,
@@ -249,6 +250,9 @@ class SGBScreener:
 
     def scan_all_tranches(self) -> List[Dict[str, Any]]:
         spot_rate = self.get_live_spot_gold_rate()
+        if not spot_rate:
+            self.data_source = "Unavailable (gold benchmark rate unavailable)"
+            return []
         today = date.today()
         results = []
 
@@ -262,7 +266,7 @@ class SGBScreener:
             self.data_source = "NSE India Live"
         except Exception as e:
             logger.warning(f"Live NSE SGB fetch failed, falling back to master list: {e}")
-            self.data_source = "Fallback Benchmark"
+            self.data_source = "Unavailable (NSE quotes could not be fetched)"
 
         if live_rows:
             for row in live_rows:
@@ -329,61 +333,19 @@ class SGBScreener:
                     "annualized_ytm_pct": ytm,
                     "tax_equivalent_yield_pct": tax_equiv_ytm,
                     "sovereign_guarantee": True,
-                    "capital_gains_tax": "0% (Exempt on RBI redemption)",
+                    "capital_gains_tax": "Depends on holder type; verify current rules",
                     "liquidity_rating": "HIGH" if volume >= 500 else ("MEDIUM" if volume >= 100 else "LOW"),
                 })
 
-        if not results:
-            for s in SGB_MASTER_SERIES:
-                maturity = datetime.strptime(s["maturity_date"], "%Y-%m-%d").date()
-                days_left = max(0, (maturity - today).days)
-                years_left = round(days_left / 365.25, 2)
-
-                ltp = round(spot_rate * s["approx_base_ltp_ratio"], 1)
-                ask_price = round(ltp + 15.0, 1)
-
-                discount_inr = round(spot_rate - ltp, 2)
-                discount_pct = round(((spot_rate - ltp) / spot_rate) * 100, 2)
-
-                ytm = self.calculate_ytm(
-                    current_price=ltp,
-                    maturity_date_str=s["maturity_date"],
-                    issue_price=s["issue_price"],
-                    coupon_rate=s["coupon_rate"],
-                    redemption_spot_price=spot_rate
-                )
-                tax_equiv_ytm = round(ytm / 0.688, 2)
-
-                results.append({
-                    "isin": s["isin"],
-                    "ticker": s["ticker"],
-                    "name": s["name"],
-                    "exchange": s["exchange"],
-                    "issue_date": s["issue_date"],
-                    "maturity_date": s["maturity_date"],
-                    "days_to_maturity": days_left,
-                    "years_to_maturity": years_left,
-                    "issue_price": s["issue_price"],
-                    "coupon_rate": s["coupon_rate"],
-                    "ltp": ltp,
-                    "ask_price": ask_price,
-                    "ask_quantity": 75,
-                    "underlying_spot_price": spot_rate,
-                    "discount_to_spot_inr": discount_inr,
-                    "discount_to_spot_pct": discount_pct,
-                    "annualized_ytm_pct": ytm,
-                    "tax_equivalent_yield_pct": tax_equiv_ytm,
-                    "sovereign_guarantee": True,
-                    "capital_gains_tax": "0% (Exempt on RBI redemption)",
-                    "liquidity_rating": "HIGH" if discount_pct < 6.0 else "EXCELLENT_OPPORTUNITY"
-                })
+        # No synthetic quotes: if NSE data is unavailable we show nothing rather than estimated prices.
 
         # Sort by best discount first
         results.sort(key=lambda x: x["discount_to_spot_pct"], reverse=True)
 
         # Persist to DB cache
         try:
-            db_manager.upsert_sgb_tranches(results)
+            if results:
+                db_manager.upsert_sgb_tranches(results)
         except Exception as e:
             logger.error(f"Failed to cache SGB tranches in DB: {e}")
 

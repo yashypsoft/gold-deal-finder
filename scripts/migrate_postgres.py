@@ -4,7 +4,7 @@ PostgreSQL Production Migration & Seed CLI Script
 Applies schema.sql to the target PostgreSQL database and seeds initial SGB tranches.
 Usage:
     python scripts/migrate_postgres.py
-    python scripts/migrate_postgres.py --db-url postgresql://user:pass@129.154.253.67:5432/scrapper_db
+    python scripts/migrate_postgres.py --db-url postgresql://USER:PASSWORD@DB_HOST:5432/DB_NAME
 """
 
 import os

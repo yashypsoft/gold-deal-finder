@@ -10,6 +10,7 @@ import asyncio
 import threading
 from typing import Dict, Any, List, Optional
 import requests
+from urllib.parse import urlsplit
 
 from config import REQUEST_TIMEOUT
 from database import db
@@ -20,39 +21,24 @@ from arbitrage_engine import arbitrage_engine
 logger = logging.getLogger(__name__)
 
 
-# Default high-demand bullion SKUs to seed the watch list
-DEFAULT_WATCH_SKUS = [
-    {
-        "sku_id": "ajio_mmtc_pamp_1g",
-        "title": "MMTC-PAMP 24K 999.9 Pure Lotus Gold Coin 1g",
-        "platform": "Ajio",
-        "url": "https://www.ajio.com/mmtc-pamp-24k-999-9-pure-lotus-gold-coin-1g/p/460775836_gold",
-        "weight_grams": 1.0,
-        "purity": "24K",
-        "target_price": 14500.0,
-        "last_status": "OUT_OF_STOCK"
-    },
-    {
-        "sku_id": "ajio_brpl_24k_5g",
-        "title": "Bangalore Refinery 24k (999) 5g Yellow Gold Bar",
-        "platform": "Ajio",
-        "url": "https://www.ajio.com/bangalore-refinery-24k-999-5g-yellow-gold-bar/p/461234567_gold",
-        "weight_grams": 5.0,
-        "purity": "24K",
-        "target_price": 72000.0,
-        "last_status": "OUT_OF_STOCK"
-    },
-    {
-        "sku_id": "myntra_malabar_1g",
-        "title": "Malabar Gold & Diamonds 24K (999) 1g Rose Design Gold Coin",
-        "platform": "Myntra",
-        "url": "https://www.myntra.com/gold-coin/malabar-gold-and-diamonds/malabar-24k-gold-coin-1g/1234567/buy",
-        "weight_grams": 1.0,
-        "purity": "24K",
-        "target_price": 14600.0,
-        "last_status": "OUT_OF_STOCK"
-    }
-]
+# No seeded SKUs: the previous defaults used placeholder product URLs (PROJECT_AUDIT FAKE-2).
+DEFAULT_WATCH_SKUS: List[Dict[str, Any]] = []
+
+# Only these retailer hosts may be polled (prevents server-side request forgery, SEC-3)
+ALLOWED_WATCH_HOSTS = {
+    "www.ajio.com", "www.myntra.com", "www.tatacliq.com", "www.flipkart.com", "www.amazon.in",
+    "www.shopsy.in", "www.tanishq.co.in", "www.mmtcpamp.com", "www.candere.com",
+    "www.malabargoldanddiamonds.com", "www.joyalukkas.in", "www.josalukkasonline.com", "www.bhimagold.com",
+}
+MAX_WATCH_ITEMS = 50
+
+
+def is_allowed_watch_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (parts.hostname or "").lower() in ALLOWED_WATCH_HOSTS and not parts.port
 
 
 class RestockSniper:
@@ -90,7 +76,11 @@ class RestockSniper:
         purity: str = "24K",
         target_price: float = 0.0
     ) -> Dict[str, Any]:
-        """Adds a SKU to the active sniper watch list"""
+        """Adds a SKU to the active sniper watch list (allow-listed retailer HTTPS URLs only)"""
+        if not is_allowed_watch_url(url):
+            raise ValueError("URL must be an https:// product page on a supported retailer")
+        if sku_id not in self.watch_list and len(self.watch_list) >= MAX_WATCH_ITEMS:
+            raise ValueError(f"Watch list is full ({MAX_WATCH_ITEMS} items)")
         item = {
             "sku_id": sku_id,
             "title": title,
@@ -144,7 +134,9 @@ class RestockSniper:
 
         try:
             # We perform a lightweight request
-            resp = requests.get(url, headers=headers, timeout=5, allow_redirects=True)
+            if not is_allowed_watch_url(url):
+                raise ValueError("URL not allowed")
+            resp = requests.get(url, headers=headers, timeout=5, allow_redirects=False)
             if resp.status_code == 200:
                 html = resp.text.lower()
                 # Check for explicit out-of-stock indicators

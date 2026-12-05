@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import hmac
 import json
+import secrets
 import logging
 import os
 import re
@@ -16,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
@@ -24,16 +26,30 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from config import (
+    ADMIN_TOKEN,
+    APP_ENV,
     AUTO_SCRAPE_INTERVAL_SECONDS,
+    BENCHMARK_OUTLIER_BELOW_MEDIAN,
     CACHE_TTL,
+    CORS_ORIGINS,
+    ENABLE_EXPERIMENTAL_TOOLS,
+    ENABLE_SUBSCRIPTIONS,
+    GST_RATE,
     HISTORICAL_SCAN_LIMIT_DEFAULT,
     MAX_HISTORICAL_SCAN_LIMIT,
+    RAZORPAY_WEBHOOK_SECRET,
     SCAN_COOLDOWN_MINUTES,
+    SENTRY_DSN,
     SUBSCRIPTION_PLANS,
     RAZORPAY_KEY_ID,
 )
-from gold_scraper import GoldScraper
-from price_calculator import GoldPriceCalculator
+from gold_scraper import GoldScraper, validate_and_clean_products
+from price_calculator import (
+    BenchmarkUnavailableError,
+    GoldPriceCalculator,
+    benchmark_status,
+    expected_price_with_gst,
+)
 from database import db_manager
 from card_engine import card_stacker, card_parser, CARD_REGISTRY, DEFAULT_SEASONAL_BANK_OFFERS
 from sgb_screener import sgb_screener
@@ -53,15 +69,45 @@ CACHE_DIR = BASE_DIR / "cache"
 for directory in (STATIC_DIR, DATA_DIR, TEMPLATES_DIR, CACHE_DIR):
     directory.mkdir(exist_ok=True)
 
-app = FastAPI(title="Gold Deal Finder", version="3.0.0")
+if SENTRY_DSN:
+    try:
+        import sentry_sdk
+
+        sentry_sdk.init(dsn=SENTRY_DSN, environment=APP_ENV, traces_sample_rate=0.0)
+    except Exception as exc:  # pragma: no cover - optional dependency
+        logger.warning(f"Sentry init failed: {exc}")
+
+app = FastAPI(title="Gold Deal Finder", version="3.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Admin-Token"],
 )
+
+
+# ==========================================
+# ACCESS CONTROL & FEATURE FLAGS
+# ==========================================
+
+def require_admin(x_admin_token: Optional[str] = Header(None)) -> None:
+    """Operational endpoints need the ADMIN_TOKEN. If no token is configured they are disabled."""
+    if not ADMIN_TOKEN:
+        raise HTTPException(status_code=403, detail=error_detail("admin_disabled", "Admin operations are disabled (ADMIN_TOKEN not set)."))
+    if not x_admin_token or not secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail=error_detail("unauthorized", "Valid X-Admin-Token header required."))
+
+
+def require_subscriptions() -> None:
+    if not ENABLE_SUBSCRIPTIONS:
+        raise HTTPException(status_code=404, detail=error_detail("feature_disabled", "Subscriptions are not available."))
+
+
+def require_experimental() -> None:
+    if not ENABLE_EXPERIMENTAL_TOOLS:
+        raise HTTPException(status_code=404, detail=error_detail("feature_disabled", "This tool is not available."))
 
 @app.middleware("http")
 async def add_no_cache_headers(request, call_next):
@@ -284,7 +330,8 @@ def load_scan_file(file_path: Path) -> Optional[Dict[str, Any]]:
         "scan_id": scan_id,
         "timestamp": timestamp,
         "total_products": len(products),
-        "good_deals": sum(1 for discount in discounts if discount >= 10),
+        # "good deals" = listings at or below today's benchmark rate incl. GST (premium <= 0)
+        "good_deals": sum(1 for discount in discounts if discount >= 0),
         "avg_discount": round(sum(discounts) / len(discounts), 2) if discounts else 0,
         "source_breakdown": source_breakdown,
         "file_name": file_path.name,
@@ -451,12 +498,10 @@ async def _warm_all_caches() -> None:
             get_scan_timeline(days=30),
             return_exceptions=True,
         )
-        await asyncio.gather(
-            get_summary_stats(),
-            get_specific_scan("latest_scan"),
-            get_sub_spot_radar(),
-            return_exceptions=True,
-        )
+        follow_up = [get_summary_stats(), get_specific_scan("latest_scan")]
+        if ENABLE_EXPERIMENTAL_TOOLS:
+            follow_up.append(get_sub_spot_radar(user_id=None, min_spread=0.0, request=None))
+        await asyncio.gather(*follow_up, return_exceptions=True)
         if not last_fetched_at:
             _touch_last_fetched_at()
         logger.info("All API caches pre-warmed successfully.")
@@ -625,29 +670,55 @@ async def get_historical_stats_endpoint():
 
 
 def _recalc_product_metrics(p: Dict[str, Any], lowest_24k: float, lowest_22k: float):
+    """Re-price a stored product against the current benchmark (pre-GST board rate + GST).
+
+    discount_percent keeps its historical name for API compatibility; premium_percent is its
+    negation and is what the UI shows ("premium over today's rate incl. GST").
+    """
     try:
         wt = float(p.get("weight_grams") or 0)
         sell = float(p.get("selling_price") or 0)
-        purity = str(p.get("purity") or "24K").upper()
-        if "22" in purity or "916" in purity:
-            rate = lowest_22k
-        elif "18" in purity or "750" in purity:
-            rate = round(lowest_24k * 0.75, 2)
-        elif "14" in purity or "585" in purity:
-            rate = round(lowest_24k * 0.585, 2)
-        elif "9" in purity or "375" in purity:
-            rate = round(lowest_24k * 0.375, 2)
-        else:
-            rate = lowest_24k
-
-        if wt > 0:
-            exp = round(wt * rate, 2)
-            p["expected_price"] = exp
-            p["spot_price"] = rate
-            if exp > 0 and sell > 0:
-                p["discount_percent"] = round(((exp - sell) / exp) * 100, 2)
+        if wt <= 0:
+            return
+        exp = expected_price_with_gst(wt, p.get("purity") or "22K", lowest_24k, lowest_22k)
+        p["expected_price"] = exp
+        p["spot_price"] = round(exp / wt / (1 + GST_RATE / 100.0), 2)
+        p["gst_percent"] = GST_RATE
+        if exp > 0 and sell > 0:
+            discount = round(((exp - sell) / exp) * 100, 2)
+            p["discount_percent"] = discount
+            p["premium_percent"] = round(-discount, 2)
     except Exception:
         pass
+
+
+def _current_benchmark() -> Optional[Dict[str, Any]]:
+    """Current benchmark payload, or None if no rate (live or last-known) exists."""
+    try:
+        return price_calculator.get_live_gold_price()
+    except BenchmarkUnavailableError:
+        return None
+    except Exception as exc:
+        logger.warning(f"Benchmark lookup failed: {exc}")
+        return None
+
+
+def _apply_benchmark(products: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Re-price products in place against the current benchmark, drop listings that fail the
+    plausibility gate (stored/merged data from older scans is re-checked too), and return the
+    benchmark freshness metadata (with 'quarantined' = number of rows hidden)."""
+    spot_data = _current_benchmark()
+    status = benchmark_status(spot_data)
+    status["quarantined"] = 0
+    if spot_data:
+        per_gram = spot_data.get("gold", {}).get("per_gram", {})
+        l24 = float(per_gram.get("999_landed") or 0)
+        l22 = float(per_gram.get("22k_landed") or 0) or round(l24 * 0.9167 / 0.999, 2)
+        if l24 > 1000:
+            valid, rejected = validate_and_clean_products(products, l24, l22)
+            products[:] = valid
+            status["quarantined"] = len(rejected)
+    return status
 
 
 @app.get("/api/v1/historical/scan/{scan_id}")
@@ -672,14 +743,11 @@ async def get_specific_scan(scan_id: str, request: Request = None):
         )
 
     if scan_data and "products" in scan_data:
-        try:
-            spot_data = price_calculator.get_live_gold_price()
-            l24 = float(spot_data.get("gold", {}).get("per_gram", {}).get("999_landed", 13936.0))
-            l22 = float(spot_data.get("gold", {}).get("per_gram", {}).get("22k_landed", round(l24 * 22 / 24, 2)))
-            for prod in scan_data["products"]:
-                _recalc_product_metrics(prod, l24, l22)
-        except Exception as e:
-            logger.warning(f"Error recalculating scan metrics: {e}")
+        scan_data["benchmark"] = _apply_benchmark(scan_data["products"])
+        scan_data["total_products"] = len(scan_data["products"])
+        discounts = [float(p.get("discount_percent") or 0) for p in scan_data["products"]]
+        scan_data["good_deals"] = sum(1 for d in discounts if d >= 0)
+        scan_data["avg_discount"] = round(sum(discounts) / len(discounts), 2) if discounts else 0
 
     if isinstance(scan_data, dict):
         scan_data["last_fetched_at"] = last_fetched_at
@@ -868,8 +936,24 @@ class ScanProgressManager:
 
         def _background_worker():
             try:
+                if _current_benchmark() is None:
+                    raise RuntimeError(
+                        "Gold benchmark rate unavailable; scan aborted so no listing is priced against a made-up rate."
+                    )
                 products = scraper.scrape_all(progress_callback=self.on_progress, sites=chosen_sites)
-                
+                rejected = list(getattr(scraper, "last_rejected", []) or [])
+                try:
+                    save_results(DATA_DIR / "quarantine_latest.json", {
+                        "scan_id": self.scan_id,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "total_rejected": len(rejected),
+                        "products": rejected,
+                    })
+                except Exception as q_err:
+                    logger.warning(f"Could not save quarantine file: {q_err}")
+                if not products:
+                    raise RuntimeError("Scan returned 0 valid products; previous data kept.")
+
                 filename = DATA_DIR / f"scan_results_{self.scan_id}.json"
                 scan_data = {
                     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -953,9 +1037,9 @@ class ScanProgressManager:
                 with self._lock:
                     self.status = "error"
                     self.error_message = str(exc)
-                    self.completed_at = datetime.utcnow()
+                    self.completed_at = datetime.now(timezone.utc)
                     self.logs.append({
-                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
                         "site": "System",
                         "type": "error",
                         "message": f"Scan failed: {exc}"
@@ -977,7 +1061,7 @@ class ScanPayload(BaseModel):
     sites: Optional[List[str]] = None
 
 
-@app.post("/api/v1/scan", response_model=Dict[str, Any])
+@app.post("/api/v1/scan", response_model=Dict[str, Any], dependencies=[Depends(require_admin)])
 async def scan_products_post(payload: Optional[ScanPayload] = None):
     """Trigger an asynchronous background scan session with optional site selection"""
     sites = payload.sites if payload and payload.sites else None
@@ -991,29 +1075,22 @@ async def scan_products_post(payload: Optional[ScanPayload] = None):
     }
 
 
-@app.get("/api/v1/scan", response_model=Dict[str, Any])
-async def scan_products_get(sites: Optional[str] = Query(None, description="Comma-separated site keys e.g. ajio,joyalukkas")):
-    """Trigger an asynchronous background scan session (GET alias with optional ?sites=...)"""
-    selected = [s.strip() for s in sites.split(",") if s.strip()] if sites else None
-    state = scan_manager.start_scan(sites=selected)
-    return {
-        "success": True,
-        "message": "Scan started in background" if state["is_running"] else "Scan already in progress",
-        "scan_id": state["scan_id"],
-        "status": state["status"],
-        "progress": state,
-    }
-
-
-@app.get("/api/v1/scan/status", response_model=Dict[str, Any])
+@app.get("/api/v1/scan/status", response_model=Dict[str, Any], dependencies=[Depends(require_admin)])
 async def get_scan_status():
     """Get live progress details of current or latest scan"""
     return scan_manager.to_dict()
 
 
-@app.post("/api/v1/scan/cancel", response_model=Dict[str, Any])
+@app.post("/api/v1/scan/cancel", response_model=Dict[str, Any], dependencies=[Depends(require_admin)])
 async def cancel_scan():
-    """Mark running scan as idle if stuck"""
+    """Reset a stuck scan status. Refuses while the scan thread is still alive, which would
+    otherwise allow two scans to run in parallel."""
+    thread = scan_manager._runner_thread
+    if thread is not None and thread.is_alive():
+        raise HTTPException(
+            status_code=409,
+            detail=error_detail("scan_running", "The scan worker is still running; it cannot be cancelled mid-flight."),
+        )
     with scan_manager._lock:
         scan_manager.status = "idle"
         scan_manager.current_site = "Cancelled"
@@ -1029,175 +1106,221 @@ async def get_spot_price():
 
     try:
         spot_price = await asyncio.to_thread(price_calculator.get_live_gold_price)
+    except BenchmarkUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=error_detail("benchmark_unavailable", "Gold rates are temporarily unavailable."),
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail=error_detail("spot_price_failed", f"Unable to fetch spot price: {exc}"),
         ) from exc
 
-    set_cached_response(cache_key, spot_price)
+    spot_price = dict(spot_price)
+    spot_price.pop("raw_api_response", None)
+    spot_price["benchmark"] = benchmark_status(spot_price)
+    # Only cache fresh data so a recovered source is picked up quickly
+    if not spot_price["benchmark"]["stale"]:
+        set_cached_response(cache_key, spot_price)
     return spot_price
 
 
-def _fetch_dealer_rates_sync() -> Dict[str, Any]:
-    import requests, re
+CHROME_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
 
-    # Fetch Bhima Gold Live Board Rates directly from bhimagold.com homepage
-    bhima_data = {
-        "brand": "Bhima Gold",
-        "tagline": "Official Live Board Rate",
-        "rate_24k_per_g": 15519.00,
-        "rate_22k_per_g": 13699.00,
-        "rate_24k_10g": 155190.00,
-        "rate_22k_8g": 109592.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.bhimagold.com"
+
+def _dealer_stub(brand: str, tagline: str, source_url: str, includes_gst: bool = False, **extra: Any) -> Dict[str, Any]:
+    """A dealer entry that is 'unavailable' until a live fetch succeeds. No hard-coded rates (DATA-4)."""
+    entry = {
+        "brand": brand,
+        "tagline": tagline,
+        "source_url": source_url,
+        "ok": False,
+        "error": "not fetched",
+        "includes_gst": includes_gst,
+        "rate_24k_per_g": None,
+        "rate_22k_per_g": None,
+        "rate_24k_10g": None,
+        "rate_22k_8g": None,
+        "rate_24k_ex_gst": None,
+        "rate_22k_ex_gst": None,
+        "updated_at": None,
     }
-    try:
-        try:
-            from curl_cffi import requests as cffi_requests
-            r_bhima = cffi_requests.get('https://www.bhimagold.com/', headers={
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
-                'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-            }, impersonate='chrome120', timeout=8)
-        except Exception:
-            r_bhima = requests.get('https://www.bhimagold.com/', headers={
-                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
-            }, timeout=8)
+    entry.update(extra)
+    return entry
 
+
+def _set_dealer_rates(entry: Dict[str, Any], r24: Optional[float], r22: Optional[float],
+                      updated_at: Optional[str] = None, r18: Optional[float] = None) -> None:
+    """Record a successful live fetch. Rates must be plausible per-gram values."""
+    try:
+        r24 = float(r24) if r24 is not None else None
+        r22 = float(r22) if r22 is not None else None
+    except (TypeError, ValueError):
+        entry["error"] = "unparseable rate"
+        return
+    if not r24 or r24 < 1000 or not r22 or r22 < 1000 or r22 > r24:
+        entry["error"] = f"implausible rate 24K={r24} 22K={r22}"
+        return
+    gst_div = (1 + GST_RATE / 100.0) if entry.get("includes_gst") else 1.0
+    entry.update({
+        "ok": True,
+        "error": None,
+        "rate_24k_per_g": r24,
+        "rate_22k_per_g": r22,
+        "rate_24k_10g": round(r24 * 10, 2),
+        "rate_22k_8g": round(r22 * 8, 2),
+        "rate_24k_ex_gst": round(r24 / gst_div, 2),
+        "rate_22k_ex_gst": round(r22 / gst_div, 2),
+        "updated_at": updated_at or datetime.now(timezone.utc).isoformat(),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    })
+    if r18:
+        entry["rate_18k_per_g"] = float(r18)
+
+
+def _summarize_dealer_rates(dealers: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Lowest pre-GST 24K rate among dealers whose live fetch succeeded.
+
+    A dealer more than BENCHMARK_OUTLIER_BELOW_MEDIAN below the median of the others is treated
+    as a bad fetch, so one parsing glitch can't drag every premium on the site.
+    """
+    live = [(k, d) for k, d in dealers.items() if isinstance(d, dict) and d.get("ok")]
+    if not live:
+        return None
+    rates = sorted(float(d["rate_24k_ex_gst"]) for _, d in live)
+    mid = len(rates) // 2
+    median = rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
+    excluded = []
+    if len(live) >= 3:
+        floor = median * (1 - BENCHMARK_OUTLIER_BELOW_MEDIAN)
+        kept = []
+        for k, d in live:
+            if float(d["rate_24k_ex_gst"]) < floor:
+                d["outlier"] = True
+                excluded.append(k)
+            else:
+                kept.append((k, d))
+        live = kept or live
+    lowest_k, lowest_d = min(live, key=lambda item: float(item[1]["rate_24k_ex_gst"]))
+    lowest_22k = min(float(d["rate_22k_ex_gst"]) for _, d in live)
+    return {
+        "lowest_key": lowest_k,
+        "lowest_brand": lowest_d.get("brand", lowest_k),
+        "lowest_rate_24k": float(lowest_d["rate_24k_ex_gst"]),
+        "lowest_rate_22k": lowest_22k,
+        "median_rate_24k": round(median, 2),
+        "sources_ok": len(live),
+        "sources_total": len(dealers),
+        "excluded_outliers": excluded,
+        "rates_exclude_gst": True,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _fetch_dealer_rates_sync() -> Dict[str, Any]:
+    import requests
+
+    try:
+        from curl_cffi import requests as cffi_requests
+    except Exception:  # pragma: no cover - curl_cffi missing
+        cffi_requests = None
+
+    def browser_session():
+        return cffi_requests.Session(impersonate='chrome120') if cffi_requests else requests.Session()
+
+    # Bhima Gold: official live board rates embedded in the homepage
+    bhima_data = _dealer_stub("Bhima Gold", "Official Online Board Rate", "https://www.bhimagold.com")
+    try:
+        r_bhima = browser_session().get('https://www.bhimagold.com/', headers={
+            'user-agent': CHROME_UA,
+            'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        }, timeout=8)
         if r_bhima.status_code == 200:
             m_24k = re.search(r'\"Online Gold Rate 24 KT \(999\)\"\s*,\s*\"rate\"\s*:\s*\"₹?\s*([\d,]+\.?\d*)\s*\/g\"', r_bhima.text)
             m_22k = re.search(r'\"Online Gold Rate 22 KT \(916\)\"\s*,\s*\"rate\"\s*:\s*\"₹?\s*([\d,]+\.?\d*)\s*\/g\"', r_bhima.text)
-            r24 = float(m_24k.group(1).replace(',', '')) if m_24k else 15519.0
-            r22 = float(m_22k.group(1).replace(',', '')) if m_22k else 13699.0
-            bhima_data.update({
-                "rate_24k_per_g": r24,
-                "rate_22k_per_g": r22,
-                "rate_24k_10g": round(r24 * 10, 2),
-                "rate_22k_8g": round(r22 * 8, 2),
-                "updated_at": datetime.now().isoformat()
-            })
+            if m_24k and m_22k:
+                _set_dealer_rates(bhima_data, float(m_24k.group(1).replace(',', '')), float(m_22k.group(1).replace(',', '')))
+            else:
+                bhima_data["error"] = "rate pattern not found"
+        else:
+            bhima_data["error"] = f"HTTP {r_bhima.status_code}"
     except Exception as e:
-        print(f"Error fetching Bhima Gold rates: {e}")
+        bhima_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching Bhima Gold rates: {e}")
 
-    # Fetch Kalyan Jewellers Rate
-    kalyan_data = {
-        "brand": "Kalyan Jewellers",
-        "tagline": "Official Board Rate",
-        "location": "AHMEDABAD",
-        "rate_24k_per_g": 15512.73,
-        "rate_22k_per_g": 14220.00,
-        "rate_24k_10g": 155127.30,
-        "rate_22k_8g": 113760.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.kalyanjewellers.net/gold-rate/Gold-Rate-Today"
-    }
+    # Kalyan Jewellers: publishes 22K only; 24K is derived from it (marked as such)
+    kalyan_data = _dealer_stub("Kalyan Jewellers", "Official Board Rate", "https://www.kalyanjewellers.net/gold-rate/Gold-Rate-Today",
+                               location="AHMEDABAD", rate_24k_derived=True)
     try:
-        headers_kalyan = {
-            'accept': 'application/json, text/javascript, */*; q=0.01',
-            'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'origin': 'https://www.kalyanjewellers.net',
-            'referer': 'https://www.kalyanjewellers.net/gold-rate/Gold-Rate-Today',
-            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
-            'x-requested-with': 'XMLHttpRequest'
-        }
         res_kalyan = requests.post(
             'https://www.kalyanjewellers.net/kalyan_gold_rates/ajax/get_rate',
-            headers=headers_kalyan,
+            headers={
+                'accept': 'application/json, text/javascript, */*; q=0.01',
+                'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'origin': 'https://www.kalyanjewellers.net',
+                'referer': 'https://www.kalyanjewellers.net/gold-rate/Gold-Rate-Today',
+                'user-agent': CHROME_UA,
+                'x-requested-with': 'XMLHttpRequest'
+            },
             data={'countryId': '1', 'stateId': '5', 'cityId': '26'},
             timeout=8
         )
         if res_kalyan.status_code == 200:
             rj = res_kalyan.json()
             raw_22k = rj.get('today_22k', '')
-            val_22k = float(re.sub(r'[^\d.]', '', raw_22k)) if raw_22k and raw_22k != 'N/A' else 14220.0
-            val_24k = round(val_22k * (24.0 / 22.0), 2)
-            kalyan_data.update({
-                "location": rj.get('place_name', 'AHMEDABAD'),
-                "rate_24k_per_g": val_24k,
-                "rate_22k_per_g": val_22k,
-                "rate_24k_10g": round(val_24k * 10, 2),
-                "rate_22k_8g": round(val_22k * 8, 2),
-                "updated_at": rj.get('updated_time', datetime.now().isoformat())
-            })
+            if raw_22k and raw_22k != 'N/A':
+                val_22k = float(re.sub(r'[^\d.]', '', raw_22k))
+                kalyan_data["location"] = rj.get('place_name', 'AHMEDABAD')
+                _set_dealer_rates(kalyan_data, round(val_22k * (24.0 / 22.0), 2), val_22k, rj.get('updated_time'))
+            else:
+                kalyan_data["error"] = "22K rate missing"
+        else:
+            kalyan_data["error"] = f"HTTP {res_kalyan.status_code}"
     except Exception as e:
-        print(f"Error fetching Kalyan rates: {e}")
+        kalyan_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching Kalyan rates: {e}")
 
-    # Fetch Tanishq Rate (Titan)
-    tanishq_data = {
-        "brand": "Tanishq (Titan)",
-        "tagline": "Official Tata Gold Rate",
-        "location": "ALL INDIA STORES",
-        "rate_24k_per_g": 16151.00,
-        "rate_22k_per_g": 14805.00,
-        "rate_18k_per_g": 12113.00,
-        "rate_24k_10g": 161510.00,
-        "rate_22k_8g": 118440.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.tanishq.co.in/gold-rate.html"
-    }
+    # Tanishq (Titan)
+    tanishq_data = _dealer_stub("Tanishq (Titan)", "Official Tanishq Gold Rate", "https://www.tanishq.co.in/gold-rate.html",
+                                location="ALL INDIA STORES")
     try:
-        try:
-            from curl_cffi import requests as c_requests
-            session_tq = c_requests.Session(impersonate='chrome120')
-        except Exception:
-            session_tq = requests.Session()
-
-        r_tq = session_tq.get('https://www.tanishq.co.in/gold-rate.html', timeout=8)
+        r_tq = browser_session().get('https://www.tanishq.co.in/gold-rate.html', timeout=8)
         if r_tq.status_code == 200 and r_tq.text:
+            r24 = r22 = r18 = None
             m_tq = re.search(r'data-goldrate22kt=\"(\d+)\"[^>]*data-goldrate24kt=\"(\d+)\"(?:[^>]*data-goldrate18kt=\"(\d+)\")?', r_tq.text)
-            if not m_tq:
+            if m_tq:
+                r22, r24 = float(m_tq.group(1)), float(m_tq.group(2))
+                r18 = float(m_tq.group(3)) if m_tq.group(3) else None
+            else:
                 m_tq = re.search(r'data-goldrate24kt=\"(\d+)\"[^>]*data-goldrate22kt=\"(\d+)\"', r_tq.text)
                 if m_tq:
-                    r24 = float(m_tq.group(1))
-                    r22 = float(m_tq.group(2))
-                    r18 = round(r24 * 0.75, 2)
-            else:
-                r22 = float(m_tq.group(1))
-                r24 = float(m_tq.group(2))
-                r18 = float(m_tq.group(3)) if m_tq.group(3) else round(r24 * 0.75, 2)
-
-            if m_tq:
+                    r24, r22 = float(m_tq.group(1)), float(m_tq.group(2))
+            if r24 and r22:
                 date_m = re.search(r'<td>(\d{2}-\d{2}-\d{4})</td>\s*<td>[^<]*<span[^>]*class=[\"\']goldpurity-rate[\"\']', r_tq.text)
-                date_str = date_m.group(1) if date_m else datetime.now().strftime('%d-%m-%Y')
-                tanishq_data.update({
-                    "rate_24k_per_g": r24,
-                    "rate_22k_per_g": r22,
-                    "rate_18k_per_g": r18,
-                    "rate_24k_10g": round(r24 * 10, 2),
-                    "rate_22k_8g": round(r22 * 8, 2),
-                    "updated_at": datetime.now().isoformat(),
-                    "rate_date": date_str
-                })
+                if date_m:
+                    tanishq_data["rate_date"] = date_m.group(1)
+                _set_dealer_rates(tanishq_data, r24, r22, r18=r18)
+            else:
+                tanishq_data["error"] = "rate attributes not found"
+        else:
+            tanishq_data["error"] = f"HTTP {r_tq.status_code}"
     except Exception as e:
-        print(f"Error fetching live Tanishq rates: {e}")
+        tanishq_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching live Tanishq rates: {e}")
 
-    # Fetch MMTC-PAMP Rate
-    mmtc_data = {
-        "brand": "MMTC-PAMP",
-        "tagline": "LBMA Accredited Refinery Live Rate",
-        "rate_24k_per_g": 16389.16,
-        "rate_22k_per_g": 15023.40,
-        "rate_24k_10g": 163891.60,
-        "rate_22k_8g": 120187.20,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.mmtcpamp.com"
-    }
+    # MMTC-PAMP: live BUY quote, which includes 3% GST (normalised to pre-GST for the benchmark)
+    mmtc_data = _dealer_stub("MMTC-PAMP", "Live Buy Quote (incl. GST)", "https://www.mmtcpamp.com",
+                             includes_gst=True, rate_22k_derived=True)
     try:
-        try:
-            from curl_cffi import requests as c_requests
-            s_mmtc = c_requests.Session(impersonate='chrome120')
-        except Exception:
-            s_mmtc = requests.Session()
-
+        s_mmtc = browser_session()
         try:
             s_mmtc.get('https://www.mmtcpamp.com/', headers={
                 'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
+                'user-agent': CHROME_UA
             }, timeout=8)
         except Exception:
             pass
-
         res_mmtc = s_mmtc.post(
             'https://www.mmtcpamp.com/api/getQuote',
             headers={
@@ -1205,37 +1328,26 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
                 'content-type': 'application/json',
                 'origin': 'https://www.mmtcpamp.com',
                 'referer': 'https://www.mmtcpamp.com/',
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
+                'user-agent': CHROME_UA
             },
             json={'currencyPair': 'XAU/INR', 'type': 'BUY'},
             timeout=8
         )
         if res_mmtc.status_code == 200:
             quote = res_mmtc.json()
-            total_amount = float(quote.get('totalAmount', 14839.89))
-            rate_24k = round(total_amount, 2)
-            rate_22k = round(rate_24k * (22.0 / 24.0), 2)
-            mmtc_data.update({
-                "rate_24k_per_g": rate_24k,
-                "rate_22k_per_g": rate_22k,
-                "rate_24k_10g": round(rate_24k * 10, 2),
-                "rate_22k_8g": round(rate_22k * 8, 2),
-                "updated_at": quote.get('createdAt', datetime.now().isoformat())
-            })
+            if quote.get('totalAmount'):
+                rate_24k = round(float(quote['totalAmount']), 2)
+                _set_dealer_rates(mmtc_data, rate_24k, round(rate_24k * (22.0 / 24.0), 2), quote.get('createdAt'))
+            else:
+                mmtc_data["error"] = "quote missing totalAmount"
+        else:
+            mmtc_data["error"] = f"HTTP {res_mmtc.status_code}"
     except Exception as e:
-        print(f"Error fetching MMTC-PAMP quote: {e}")
+        mmtc_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching MMTC-PAMP quote: {e}")
 
-    # Fetch Jos Alukkas Rate
-    josalukkas_data = {
-        "brand": "Jos Alukkas",
-        "tagline": "Official Online Board Rate",
-        "rate_24k_per_g": 15518.00,
-        "rate_22k_per_g": 14220.00,
-        "rate_24k_10g": 155180.00,
-        "rate_22k_8g": 113760.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.josalukkasonline.com/"
-    }
+    # Jos Alukkas
+    josalukkas_data = _dealer_stub("Jos Alukkas", "Official Online Board Rate", "https://www.josalukkasonline.com/")
     try:
         res_jos = requests.post(
             'https://backend.josalukkasonline.com/api/Master/GetLatestGoldRate/',
@@ -1244,38 +1356,25 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
                 'content-type': 'application/json',
                 'origin': 'https://www.josalukkasonline.com',
                 'referer': 'https://www.josalukkasonline.com/',
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
+                'user-agent': CHROME_UA
             },
             json={},
             timeout=8
         )
         if res_jos.status_code == 200:
-            rate_json = res_jos.json()
-            d = rate_json.get('Data', {})
-            r24 = float(d.get('R24KT', 15518.0))
-            r22 = float(d.get('R22KT', 14220.0))
-            last_upd = d.get('LastUpdated', datetime.now().isoformat())
-            josalukkas_data.update({
-                "rate_24k_per_g": r24,
-                "rate_22k_per_g": r22,
-                "rate_24k_10g": round(r24 * 10, 2),
-                "rate_22k_8g": round(r22 * 8, 2),
-                "updated_at": last_upd
-            })
+            d = (res_jos.json() or {}).get('Data') or {}
+            if d.get('R24KT') and d.get('R22KT'):
+                _set_dealer_rates(josalukkas_data, d['R24KT'], d['R22KT'], d.get('LastUpdated'))
+            else:
+                josalukkas_data["error"] = "rates missing"
+        else:
+            josalukkas_data["error"] = f"HTTP {res_jos.status_code}"
     except Exception as e:
-        print(f"Error fetching Jos Alukkas gold rate: {e}")
+        josalukkas_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching Jos Alukkas gold rate: {e}")
 
-    # Fetch Joyalukkas Rate
-    joyalukkas_data = {
-        "brand": "Joyalukkas",
-        "tagline": "Official Online Board Rate",
-        "rate_24k_per_g": 15513.00,
-        "rate_22k_per_g": 14220.00,
-        "rate_24k_10g": 155130.00,
-        "rate_22k_8g": 113760.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.joyalukkas.in/"
-    }
+    # Joyalukkas
+    joyalukkas_data = _dealer_stub("Joyalukkas", "Official Online Board Rate", "https://www.joyalukkas.in/")
     try:
         url_joy = 'https://www.joyalukkas.in/graphql?query=query+getgoldrates%7Bgetgoldrates%7BId+Message+Status+metal_rate_time+Data%7BId+BRANCH_CODE+BRANCH_NAME+GOLD_14KT_RATE+GOLD_18KT_RATE+GOLD_22KT_RATE+GOLD_24KT_RATE+SILVER_RATE+SILVER_RATE100+SILVER_RATE999+PLATINUM_RATE+__typename%7D__typename%7D%7D&operationName=getgoldrates&variables=%7B%7D'
         res_joy = requests.get(
@@ -1284,7 +1383,7 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
                 'accept': '*/*',
                 'content-type': 'application/json',
                 'store': 'default',
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+                'user-agent': CHROME_UA,
                 'x-app-version': '0.0.1',
                 'x-channel-id': 'WEB',
                 'x-device-type': 'Desktop',
@@ -1293,51 +1392,36 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
             timeout=10
         )
         if res_joy.status_code == 200:
-            joy_json = res_joy.json()
-            gr_d = joy_json.get('data', {}).get('getgoldrates', {})
-            d_list = gr_d.get('Data', [])
-            if d_list:
-                item0 = d_list[0]
-                r24_j = float(item0.get('GOLD_24KT_RATE', 15513.0))
-                r22_j = float(item0.get('GOLD_22KT_RATE', 14220.0))
-                last_upd_j = gr_d.get('metal_rate_time', datetime.now().isoformat())
-                joyalukkas_data.update({
-                    "rate_24k_per_g": r24_j,
-                    "rate_22k_per_g": r22_j,
-                    "rate_24k_10g": round(r24_j * 10, 2),
-                    "rate_22k_8g": round(r22_j * 8, 2),
-                    "updated_at": last_upd_j
-                })
+            gr_d = (res_joy.json().get('data') or {}).get('getgoldrates') or {}
+            d_list = gr_d.get('Data') or []
+            if d_list and d_list[0].get('GOLD_24KT_RATE') and d_list[0].get('GOLD_22KT_RATE'):
+                _set_dealer_rates(joyalukkas_data, d_list[0]['GOLD_24KT_RATE'], d_list[0]['GOLD_22KT_RATE'], gr_d.get('metal_rate_time'))
+            else:
+                joyalukkas_data["error"] = "rates missing"
+        else:
+            joyalukkas_data["error"] = f"HTTP {res_joy.status_code}"
     except Exception as e:
-        print(f"Error fetching Joyalukkas gold rate: {e}")
+        joyalukkas_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching Joyalukkas gold rate: {e}")
 
-    # Fetch Malabar Gold Rate
-    malabar_data = {
-        "brand": "Malabar Gold",
-        "tagline": "Official Online Board Rate",
-        "rate_24k_per_g": 15513.00,
-        "rate_22k_per_g": 14220.00,
-        "rate_24k_10g": 155130.00,
-        "rate_22k_8g": 113760.00,
-        "updated_at": datetime.now().isoformat(),
-        "source_url": "https://www.malabargoldanddiamonds.com/in/pan-india/en/live-gold-rate.html"
-    }
+    # Malabar Gold
+    malabar_data = _dealer_stub("Malabar Gold", "Official Online Board Rate",
+                                "https://www.malabargoldanddiamonds.com/in/pan-india/en/live-gold-rate.html")
     try:
         url_malabar = 'https://www.malabargoldanddiamonds.com/graphql-magento?query=query%20getMetalRate(%24filter%3A%20MetalRateFilterInput)%20%7B%20getMetalRate(filter%3A%20%24filter)%20%7B%20items%20%7B%20entry_date%20entry_time%20purity%20unit%20rate%20country%20state%20%7D%20%7D%20%7D&variables=%7B%22filter%22%3A%7B%22metal_type%22%3A%22gold%22%2C%22country%22%3A%22India%22%7D%7D'
         res_mal = requests.get(
             url_malabar,
             headers={
                 'accept': '*/*',
-                'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+                'user-agent': CHROME_UA,
                 'referer': 'https://www.malabargoldanddiamonds.com/in/pan-india/en/live-gold-rate.html'
             },
             timeout=8
         )
         if res_mal.status_code == 200:
-            mal_json = res_mal.json()
-            items_m = mal_json.get('data', {}).get('getMetalRate', {}).get('items', [])
-            r24_m, r22_m = 15513.0, 14220.0
-            last_date, last_time = '', ''
+            items_m = ((res_mal.json().get('data') or {}).get('getMetalRate') or {}).get('items') or []
+            r24_m = r22_m = None
+            last_date = last_time = ''
             for it in items_m:
                 p = (it.get('purity') or '').lower()
                 r = float(it.get('rate', 0) or 0)
@@ -1347,19 +1431,17 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
                     last_time = it.get('entry_time', '')
                 elif p == '22k' and r > 1000:
                     r22_m = r
-            
-            upd_m = f"{last_date} {last_time}".strip() if last_date else datetime.now().isoformat()
-            malabar_data.update({
-                "rate_24k_per_g": r24_m,
-                "rate_22k_per_g": r22_m,
-                "rate_24k_10g": round(r24_m * 10, 2),
-                "rate_22k_8g": round(r22_m * 8, 2),
-                "updated_at": upd_m
-            })
+            if r24_m and r22_m:
+                _set_dealer_rates(malabar_data, r24_m, r22_m, f"{last_date} {last_time}".strip() or None)
+            else:
+                malabar_data["error"] = "rates missing"
+        else:
+            malabar_data["error"] = f"HTTP {res_mal.status_code}"
     except Exception as e:
-        print(f"Error fetching Malabar Gold rate: {e}")
+        malabar_data["error"] = str(e)[:200]
+        logger.warning(f"Error fetching Malabar Gold rate: {e}")
 
-    dealers_dict = {
+    dealers_dict: Dict[str, Any] = {
         "bhima": bhima_data,
         "kalyan": kalyan_data,
         "tanishq": tanishq_data,
@@ -1368,28 +1450,13 @@ def _fetch_dealer_rates_sync() -> Dict[str, Any]:
         "joyalukkas": joyalukkas_data,
         "malabar": malabar_data
     }
+    for key, entry in dealers_dict.items():
+        if not entry.get("ok"):
+            logger.warning(f"Dealer rate unavailable for {key}: {entry.get('error')}")
 
-    # Find the lowest price among the 7 dealers
-    valid_entries = [
-        (k, v) for k, v in dealers_dict.items()
-        if isinstance(v, dict) and float(v.get("rate_24k_per_g", 0)) > 1000
-    ]
-    if valid_entries:
-        lowest_k, lowest_dealer = min(valid_entries, key=lambda item: float(item[1]["rate_24k_per_g"]))
-        lowest_24k = float(lowest_dealer["rate_24k_per_g"])
-        valid_22k = [
-            float(v["rate_22k_per_g"]) for _, v in valid_entries
-            if float(v.get("rate_22k_per_g", 0)) > 1000
-        ]
-        lowest_22k = min(valid_22k) if valid_22k else round(lowest_24k * (22.0 / 24.0), 2)
-        dealers_dict["_summary"] = {
-            "lowest_key": lowest_k,
-            "lowest_brand": lowest_dealer.get("brand", lowest_k),
-            "lowest_rate_24k": lowest_24k,
-            "lowest_rate_22k": lowest_22k,
-            "updated_at": datetime.now().isoformat()
-        }
-
+    summary = _summarize_dealer_rates(dealers_dict)
+    if summary:
+        dealers_dict["_summary"] = summary
     return dealers_dict
 
 
@@ -1401,7 +1468,8 @@ async def get_dealer_rates():
         return cached
 
     rates = await asyncio.to_thread(_fetch_dealer_rates_sync)
-    set_cached_response(cache_key, rates)
+    if rates.get("_summary"):
+        set_cached_response(cache_key, rates)
     return rates
 
 
@@ -1418,21 +1486,15 @@ async def get_latest_products(limit: int = Query(100, ge=1, le=1000, description
         return []
 
     scan_data = load_scan_file(scan_files[0])
-    products = scan_data["products"][:limit] if scan_data else []
+    products = list(scan_data["products"]) if scan_data else []
     if products:
-        try:
-            spot_data = price_calculator.get_live_gold_price()
-            l24 = float(spot_data.get("gold", {}).get("per_gram", {}).get("999_landed", 13936.0))
-            l22 = float(spot_data.get("gold", {}).get("per_gram", {}).get("22k_landed", round(l24 * 22 / 24, 2)))
-            for prod in products:
-                _recalc_product_metrics(prod, l24, l22)
-        except Exception as e:
-            logger.warning(f"Error recalculating latest products metrics: {e}")
+        _apply_benchmark(products)
+    products = products[:limit]
     set_cached_response(cache_key, products)
     return products
 
 
-@app.post("/api/v1/cache/clear")
+@app.post("/api/v1/cache/clear", dependencies=[Depends(require_admin)])
 async def clear_cache():
     clear_response_cache()
     return {"message": "Cache cleared", "status": "success"}
@@ -1450,7 +1512,7 @@ async def get_summary_stats():
 
     live_total = len(live_products)
     live_avg_discount = sum(product.get("discount_percent", 0) for product in live_products) / live_total if live_total else 0
-    live_good_deals = sum(1 for product in live_products if product.get("discount_percent", 0) >= 10)
+    live_good_deals = sum(1 for product in live_products if product.get("discount_percent", 0) >= 0)
 
     live_sources: Dict[str, int] = {}
     for product in live_products:
@@ -1471,17 +1533,65 @@ async def get_summary_stats():
     return result
 
 
+def _latest_scan_age_seconds() -> Optional[float]:
+    latest = DATA_DIR / "latest_scan.json"
+    if not latest.exists():
+        return None
+    return max(0.0, datetime.now().timestamp() - latest.stat().st_mtime)
+
+
 @app.get("/api/v1/health")
 async def health_check():
+    """Liveness: the web process is up. Always 200 while serving (use /health/data for freshness)."""
+    scan_age = _latest_scan_age_seconds()
     return {
         "status": "healthy",
-        "timestamp": datetime.now().isoformat(),
-        "cache_size": len(response_cache),
-        "scan_files": len(get_all_scan_files()),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": app.version,
-        "scan_cooldown_minutes": SCAN_COOLDOWN_MINUTES,
-        "db_mode": "postgresql" if db_manager.use_postgres else "sqlite"
+        "scan_files": len(get_all_scan_files()),
+        "latest_scan_age_seconds": round(scan_age) if scan_age is not None else None,
+        "db_mode": "postgresql" if db_manager.use_postgres else "sqlite",
     }
+
+
+@app.get("/api/v1/health/data")
+async def data_health_check():
+    """Data freshness for uptime monitors: 503 if the benchmark is stale/unavailable or the
+    latest scan is older than 3x the auto-scrape interval."""
+    spot = await asyncio.to_thread(_current_benchmark)
+    bench = benchmark_status(spot)
+    scan_age = _latest_scan_age_seconds()
+    scan_stale = scan_age is None or scan_age > 3 * max(300, AUTO_SCRAPE_INTERVAL_SECONDS)
+    healthy = bench["available"] and not bench["stale"] and not scan_stale
+    body = {
+        "status": "ok" if healthy else "degraded",
+        "benchmark": bench,
+        "latest_scan_age_seconds": round(scan_age) if scan_age is not None else None,
+        "scan_stale": scan_stale,
+    }
+    return Response(content=json.dumps(body, default=str), media_type="application/json", status_code=200 if healthy else 503)
+
+
+@app.get("/api/v1/config")
+async def public_config():
+    """Feature flags and pricing conventions the frontend needs."""
+    return {
+        "features": {
+            "subscriptions": ENABLE_SUBSCRIPTIONS,
+            "experimental_tools": ENABLE_EXPERIMENTAL_TOOLS,
+            "admin_enabled": bool(ADMIN_TOKEN),
+        },
+        "pricing": {
+            "gst_percent": GST_RATE,
+            "benchmark": "lowest live jeweller board rate (pre-GST), plus GST",
+            "outlier_below_median_pct": round(BENCHMARK_OUTLIER_BELOW_MEDIAN * 100, 1),
+        },
+    }
+
+
+@app.get("/api/v1/admin/verify", dependencies=[Depends(require_admin)], include_in_schema=False)
+async def admin_verify():
+    return {"status": "ok"}
 
 
 # ==========================================
@@ -1508,7 +1618,7 @@ class CardStackRequest(BaseModel):
     card_ids: Optional[List[str]] = None
 
 
-@app.get("/api/v1/subscription/plans")
+@app.get("/api/v1/subscription/plans", dependencies=[Depends(require_subscriptions)])
 async def get_subscription_plans():
     """Returns available pricing plans and features for the Indian market."""
     return {
@@ -1518,7 +1628,7 @@ async def get_subscription_plans():
     }
 
 
-@app.post("/api/v1/subscription/upgrade")
+@app.post("/api/v1/subscription/upgrade", dependencies=[Depends(require_subscriptions)])
 async def upgrade_subscription(req: UpgradePlanRequest):
     """Upgrades user tier and generates active subscription record."""
     plan = SUBSCRIPTION_PLANS.get(req.plan_id)
@@ -1535,7 +1645,7 @@ async def upgrade_subscription(req: UpgradePlanRequest):
     return {"status": "success", "subscription": result}
 
 
-@app.get("/api/v1/user/profile")
+@app.get("/api/v1/user/profile", dependencies=[Depends(require_subscriptions)])
 async def get_user_profile(user_id: str = Query("user_default")):
     """Retrieves user tier, active subscription, and saved credit cards."""
     user = db_manager.get_or_create_user(user_id=user_id)
@@ -1548,7 +1658,7 @@ async def get_user_profile(user_id: str = Query("user_default")):
     }
 
 
-@app.post("/api/v1/user/cards")
+@app.post("/api/v1/user/cards", dependencies=[Depends(require_subscriptions)])
 async def update_user_cards(req: UpdateCardsRequest):
     """Saves user's credit card portfolio for personalized price stacking."""
     db_manager.set_user_cards(user_id=req.user_id, card_names=req.card_ids)
@@ -1580,7 +1690,9 @@ async def get_card_catalog():
 async def calculate_card_stack(req: CardStackRequest):
     """Calculates optimal out-of-pocket payment and highlight card for any product."""
     rates = arbitrage_engine.get_live_spot_rates()
-    spot = rates.get(req.purity, rates.get("24K", 7400.0))
+    spot = rates.get(req.purity) or rates.get("24K")
+    if not spot:
+        raise HTTPException(status_code=503, detail=error_detail("benchmark_unavailable", "Gold rates are temporarily unavailable."))
     result = card_stacker.calculate_stack(
         selling_price=req.selling_price,
         weight_grams=req.weight_grams,
@@ -1596,7 +1708,6 @@ async def calculate_card_stack(req: CardStackRequest):
 # SAAS ARBITRAGE & SGB SCREENER ENDPOINTS
 # ==========================================
 
-@app.get("/api/v1/arbitrage/sub-spot")
 async def get_sub_spot_radar(
     user_id: Optional[str] = None,
     min_spread: Optional[float] = 0.0,
@@ -1635,6 +1746,15 @@ async def get_sub_spot_radar(
     return get_cached_gzip_response(cache_key, radar_data, request)
 
 
+@app.get("/api/v1/arbitrage/sub-spot", dependencies=[Depends(require_experimental)])
+async def get_sub_spot_radar_endpoint(
+    user_id: Optional[str] = None,
+    min_spread: Optional[float] = 0.0,
+    request: Request = None,
+):
+    return await get_sub_spot_radar(user_id=user_id, min_spread=min_spread, request=request)
+
+
 @app.get("/api/v1/sgb/screener")
 async def get_sgb_screener(
     min_discount: Optional[float] = Query(-10.0),
@@ -1658,6 +1778,9 @@ async def get_sgb_screener(
         }
         set_cached_response(raw_cache_key, cached_bundle)
 
+    if not cached_bundle["tranches"]:
+        # Don't cache an empty/unavailable result for an hour; retry on the next request
+        response_cache.pop(raw_cache_key, None)
     threshold = -10.0 if min_discount is None else min_discount
     filtered = [t for t in cached_bundle["tranches"] if t["discount_to_spot_pct"] >= threshold]
 
@@ -1673,11 +1796,21 @@ async def get_sgb_screener(
     }
 
 
-@app.post("/api/v1/subscription/webhook")
-async def razorpay_webhook(payload: Dict[str, Any]):
-    """Receives Razorpay payment confirmation webhook."""
-    event = payload.get("event")
-    logger.info(f"Received payment webhook event: {event}")
+@app.post("/api/v1/subscription/webhook", dependencies=[Depends(require_subscriptions)])
+async def razorpay_webhook(request: Request):
+    """Razorpay webhook. Rejects any payload whose HMAC-SHA256 signature does not match (SEC-6)."""
+    body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature", "")
+    if not RAZORPAY_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail=error_detail("webhook_not_configured", "Webhook secret not configured."))
+    expected = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(expected, signature):
+        raise HTTPException(status_code=400, detail=error_detail("invalid_signature", "Webhook signature mismatch."))
+    try:
+        event = json.loads(body or b"{}").get("event")
+    except ValueError:
+        raise HTTPException(status_code=400, detail=error_detail("invalid_payload", "Webhook body is not JSON."))
+    logger.info(f"Received verified payment webhook event: {event}")
     return {"status": "received", "event": event}
 
 
@@ -1685,28 +1818,15 @@ async def razorpay_webhook(payload: Dict[str, Any]):
 # VIRAL MARKETING & PROOF RECEIPT ENDPOINTS
 # ==========================================
 
-@app.get("/api/v1/marketing/receipt")
+@app.get("/api/v1/marketing/receipt", dependencies=[Depends(require_experimental)])
 async def get_viral_deal_receipt():
     """Generates ASCII receipt, Tweet text, and metadata for the top active sub-spot deal."""
-    radar = await get_sub_spot_radar()
+    radar = await get_sub_spot_radar(user_id=None, min_spread=0.0, request=None)
     deals = radar.get("sub_spot_deals", [])
 
-    if deals:
-        top_deal = deals[0]
-    else:
-        top_deal = {
-            "title": "10g 24K Kundan Gold Bar (999 Purity)",
-            "source": "Tata CLiQ",
-            "weight_grams": 10.0,
-            "purity": "24K",
-            "selling_price": 149270.0,
-            "live_spot_rate_per_gram": 15837.5,
-            "effective_net_price": 124345.0,
-            "effective_price_per_gram": 12434.5,
-            "spread_per_gram": 3403.0,
-            "total_stack_savings": 34030.0,
-            "recommended_card": "Tata Neu Infinity HDFC"
-        }
+    if not deals:
+        raise HTTPException(status_code=404, detail=error_detail("no_deals", "No qualifying deal right now."))
+    top_deal = deals[0]
 
     ascii_card = receipt_generator.generate_ascii_receipt(top_deal, seconds_active=260)
     tweet_text = receipt_generator.generate_tweet_text(top_deal, seconds_active=260)
@@ -1723,28 +1843,15 @@ async def get_viral_deal_receipt():
     }
 
 
-@app.get("/api/v1/marketing/receipt/svg")
+@app.get("/api/v1/marketing/receipt/svg", dependencies=[Depends(require_experimental)])
 async def get_viral_deal_receipt_svg():
     """Renders high-res SVG graphic receipt directly for Twitter/LinkedIn embedding."""
-    radar = await get_sub_spot_radar()
+    radar = await get_sub_spot_radar(user_id=None, min_spread=0.0, request=None)
     deals = radar.get("sub_spot_deals", [])
 
-    if deals:
-        top_deal = deals[0]
-    else:
-        top_deal = {
-            "title": "10g 24K Kundan Gold Bar (999 Purity)",
-            "source": "Tata CLiQ",
-            "weight_grams": 10.0,
-            "purity": "24K",
-            "selling_price": 149270.0,
-            "live_spot_rate_per_gram": 15837.5,
-            "effective_net_price": 124345.0,
-            "effective_price_per_gram": 12434.5,
-            "spread_per_gram": 3403.0,
-            "total_stack_savings": 34030.0,
-            "recommended_card": "Tata Neu Infinity HDFC"
-        }
+    if not deals:
+        raise HTTPException(status_code=404, detail=error_detail("no_deals", "No qualifying deal right now."))
+    top_deal = deals[0]
 
     svg_content = receipt_generator.generate_svg_receipt(top_deal, seconds_active=260)
     return Response(content=svg_content, media_type="image/svg+xml")
@@ -1768,7 +1875,7 @@ class WhatsAppTestRequest(BaseModel):
     phone: str
 
 
-@app.get("/api/v1/arbitrage/buyback-calculator")
+@app.get("/api/v1/arbitrage/buyback-calculator", dependencies=[Depends(require_experimental)])
 async def calculate_buyback_payout(
     delivered_cost: float = Query(..., description="Net delivered purchase cost paid online"),
     weight: float = Query(..., description="Weight in grams"),
@@ -1791,10 +1898,10 @@ async def calculate_buyback_payout(
     return result
 
 
-@app.get("/api/v1/arbitrage/sub-spot-buybacks")
+@app.get("/api/v1/arbitrage/sub-spot-buybacks", dependencies=[Depends(require_experimental)])
 async def get_sub_spot_buybacks(limit: int = Query(20, ge=1, le=100)):
     """Returns top active sub-spot deals evaluated with physical bullion buyback liquidation profit."""
-    radar = await get_sub_spot_radar()
+    radar = await get_sub_spot_radar(user_id=None, min_spread=0.0, request=None)
     deals = radar.get("sub_spot_deals", [])[:limit]
 
     evaluated = []
@@ -1814,50 +1921,53 @@ async def get_sub_spot_buybacks(limit: int = Query(20, ge=1, le=100)):
     }
 
 
-@app.get("/api/v1/sniper/status")
+@app.get("/api/v1/sniper/status", dependencies=[Depends(require_experimental)])
 async def get_sniper_status():
     """Returns active restock sniper operational status and monitored SKUs."""
     return restock_sniper.get_status()
 
 
-@app.post("/api/v1/sniper/watch")
+@app.post("/api/v1/sniper/watch", dependencies=[Depends(require_experimental), Depends(require_admin)])
 async def add_sniper_watch_item(req: WatchSkuRequest):
     """Adds a target SKU to the high-frequency restock watch list."""
-    item = restock_sniper.add_watch_sku(
-        sku_id=req.sku_id,
-        title=req.title,
-        platform=req.platform,
-        url=req.url,
-        weight_grams=req.weight_grams,
-        purity=req.purity,
-        target_price=req.target_price
-    )
+    try:
+        item = restock_sniper.add_watch_sku(
+            sku_id=req.sku_id,
+            title=req.title,
+            platform=req.platform,
+            url=req.url,
+            weight_grams=req.weight_grams,
+            purity=req.purity,
+            target_price=req.target_price
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=error_detail("invalid_watch_item", str(exc)))
     return {"status": "added", "item": item}
 
 
-@app.post("/api/v1/sniper/poll-now")
+@app.post("/api/v1/sniper/poll-now", dependencies=[Depends(require_experimental), Depends(require_admin)])
 async def poll_sniper_now():
     """Triggers an immediate check pass on all monitored restock SKUs."""
     results = restock_sniper.poll_once()
     return {"status": "success", "polled_count": len(results), "results": results}
 
 
-@app.post("/api/v1/alerts/test-whatsapp")
+@app.post("/api/v1/alerts/test-whatsapp", dependencies=[Depends(require_experimental), Depends(require_admin)])
 async def test_whatsapp_alert(req: WhatsAppTestRequest):
     """Sends or simulates a VIP deal alert to a WhatsApp number."""
     sample_deal = {
-        "title": "10g 24K Kundan Gold Bar (999 Purity)",
-        "source": "Tata CLiQ",
-        "weight_grams": 10.0,
-        "purity": "24K",
-        "selling_price": 149270.0,
-        "live_spot_rate_per_gram": 15837.5,
-        "effective_net_price": 124345.0,
-        "effective_price_per_gram": 12434.5,
-        "spread_per_gram": 3403.0,
-        "total_stack_savings": 34030.0,
-        "recommended_card": "Tata Neu Infinity HDFC",
-        "url": "http://localhost:8000"
+        "title": "TEST MESSAGE - not a real deal",
+        "source": "Gold Deal Finder (test)",
+        "weight_grams": 0,
+        "purity": "-",
+        "selling_price": 0,
+        "live_spot_rate_per_gram": 0,
+        "effective_net_price": 0,
+        "effective_price_per_gram": 0,
+        "spread_per_gram": 0,
+        "total_stack_savings": 0,
+        "recommended_card": "-",
+        "url": "https://gold-deal.yashprajapati.com",
     }
     result = vip_dispatcher.dispatch_whatsapp_alert(phone=req.phone, deal=sample_deal)
     return result
