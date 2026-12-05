@@ -414,19 +414,30 @@ class GoldScraper:
             'accept': 'application/json, text/plain, */*',
             'accept-language': 'en-GB,en-US;q=0.9,en;q=0.8',
             'referer': 'https://www.ajio.com/search/?text=gold%20coin',
-            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
         }
 
-        try:
-            from curl_cffi import requests as cffi_requests
-            session = cffi_requests.Session(impersonate='chrome120')
-            # Warm up session on search landing page to get Akamai cookies
-            session.get('https://www.ajio.com/search/?text=gold%20coin', headers=headers, timeout=12)
-        except Exception as e:
-            print(f"cffi session init warning: {e}")
-            session = requests.Session()
+        def build_ajio_session(proxies: Optional[Dict[str, str]] = None):
+            try:
+                from curl_cffi import requests as cffi_requests
+                s = cffi_requests.Session(impersonate='chrome136', proxies=proxies)
+                try:
+                    s.get('https://www.ajio.com/search/?text=gold%20coin', headers=headers, timeout=20)
+                except Exception as warm_err:
+                    print(f"AJIO warmup warning (proxy={bool(proxies)}): {warm_err}")
+                return s, dict(s.cookies)
+            except Exception as e:
+                print(f"AJIO cffi init warning: {e}")
+                return requests.Session(), {}
 
-        def fetch_page(page: int):
+        warp = self._get_warp_proxies()
+        proxy_candidates: List[Optional[Dict[str, str]]] = [None] + ([warp] if warp else [])
+
+        active_cookies: Dict[str, str] = {}
+        active_proxy: Optional[Dict[str, str]] = None
+        p0_products: List[Dict] = []
+
+        def fetch_page_data(page: int, cookies: Dict[str, str], proxies: Optional[Dict[str, str]]) -> Tuple[int, List[Dict]]:
             params = {
                 'fields': 'SITE',
                 'currentPage': page,
@@ -435,40 +446,47 @@ class GoldScraper:
                 'query': 'gold coin:relevance',
                 'gridDensity': '3'
             }
-
             try:
-                r = session.get(
-                    AJIO_API_URL,
-                    params=params,
-                    headers=headers,
-                    timeout=12
-                )
-
+                from curl_cffi import requests as cffi_requests
+                s = cffi_requests.Session(impersonate='chrome136', proxies=proxies)
+                for k, v in cookies.items():
+                    s.cookies.set(k, v, domain='.ajio.com')
+                r = s.get(AJIO_API_URL, params=params, headers=headers, timeout=20)
                 if r.status_code != 200:
                     print(f"Page {page} failed: {r.status_code}")
-                    return []
-
+                    return r.status_code, []
                 data = r.json()
                 page_products = []
-
                 for p in data.get("products", []):
                     parsed = self._parse_ajio_product(p)
                     if parsed:
                         page_products.append(parsed)
-
                 print(f"Page {page}: {len(page_products)} valid")
-                return page_products
-
+                return 200, page_products
             except Exception as e:
                 print(f"Page {page} error: {e}")
-                return []
+                return 0, []
 
-        # Run sequential or threadpool requests using the warmed session
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            futures = [ex.submit(fetch_page, p) for p in range(0, 12)]
+        # Probe page 0 across direct -> WARP until we get 200
+        for px in proxy_candidates:
+            _, cookies = build_ajio_session(proxies=px)
+            status, p0_items = fetch_page_data(0, cookies, px)
+            if status == 200:
+                active_cookies = cookies
+                active_proxy = px
+                p0_products = p0_items
+                if px:
+                    print("✅ AJIO using WARP proxy fallback")
+                break
 
-            for f in as_completed(futures):
-                products.extend(f.result())
+        if p0_products or active_cookies is not None:
+            products.extend(p0_products)
+            if p0_products:
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    futures = [ex.submit(fetch_page_data, p, active_cookies, active_proxy) for p in range(1, 12)]
+                    for f in as_completed(futures):
+                        _, res = f.result()
+                        products.extend(res)
 
         print(f"✅ AJIO total: {len(products)}")
         return products
@@ -1937,7 +1955,7 @@ class GoldScraper:
             total_pages = 1
             for px in proxies_list:
                 try:
-                    r = c_requests.Session(impersonate='chrome136', proxies=px).get(base_url.format(page=1), headers=headers, timeout=15)
+                    r = c_requests.Session(impersonate='chrome136', proxies=px).get(base_url.format(page=1), headers=headers, timeout=20)
                     if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
                         html_pages.append(r.text)
                         active_proxy = px
@@ -1951,7 +1969,7 @@ class GoldScraper:
             if total_pages > 1 and html_pages:
                 def fetch_amazon_page(page_num: int) -> str:
                     try:
-                        r = c_requests.Session(impersonate='chrome136', proxies=active_proxy).get(base_url.format(page=page_num), headers=headers, timeout=15)
+                        r = c_requests.Session(impersonate='chrome136', proxies=active_proxy).get(base_url.format(page=page_num), headers=headers, timeout=20)
                         if r.status_code == 200 and 'data-component-type="s-search-result"' in r.text:
                             return r.text
                     except Exception:
@@ -2191,7 +2209,7 @@ class GoldScraper:
                     progress_callback(key, 'error', 0, f"Failed scraping {name}: {exc}")
                 return []
 
-        with ThreadPoolExecutor(max_workers=18) as ex:
+        with ThreadPoolExecutor(max_workers=4) as ex:
             futures = {ex.submit(run_scraper, key, name, fn): (key, name) for key, name, fn in tasks}
             for f in as_completed(futures):
                 key, name = futures[f]
